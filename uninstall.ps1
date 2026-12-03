@@ -1,7 +1,8 @@
-# Removes AI & Battery Usage Monitor (keeps your settings unless you pass -Settings).
+﻿# Removes Usage Monitor (keeps your settings unless you pass -Settings).
 param([switch]$Settings)
-Get-Process AIBatteryUsageMonitor -ErrorAction SilentlyContinue | Stop-Process -Force
-Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name AIBatteryUsageMonitor -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $env:LOCALAPPDATA 'Programs\AIBatteryUsageMonitor') -Recurse -Force -ErrorAction SilentlyContinue
-if ($Settings) { Remove-Item (Join-Path $env:APPDATA 'AIBatteryUsageMonitor') -Recurse -Force -ErrorAction SilentlyContinue }
-Write-Host "AI & Battery Usage Monitor removed."
+Get-Process UsageMonitor -ErrorAction SilentlyContinue | Stop-Process -Force
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name UsageMonitor -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $env:LOCALAPPDATA 'Programs\UsageMonitor') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Usage Monitor.lnk') -ErrorAction SilentlyContinue
+if ($Settings) { Remove-Item (Join-Path $env:APPDATA 'UsageMonitor') -Recurse -Force -ErrorAction SilentlyContinue }
+Write-Host "Usage Monitor removed."

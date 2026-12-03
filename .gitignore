@@ -1,3 +1,4 @@
 *.exe
 *.part
 *.png
+!icon-preview.png

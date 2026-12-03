@@ -1,4 +1,6 @@
-# AI & Battery Usage Monitor
+﻿# Usage Monitor
+
+<img src="icon-preview.png" width="96" align="right" alt="">
 
 A small Windows taskbar strip for the numbers you actually check:
 
@@ -17,7 +19,7 @@ It runs natively on ARM64 (Snapdragon) and x64. It's plain .NET Framework 4.8, s
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This builds the app into `%LOCALAPPDATA%\Programs\AIBatteryUsageMonitor`, starts it, and sets it to start when you sign in. Run it again after pulling changes to update.
+This builds the app into `%LOCALAPPDATA%\Programs\UsageMonitor`, starts it, and sets it to start when you sign in. Run it again after pulling changes to update.
 
 To remove it, run `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`. Add `-Settings` to delete your settings too.
 
@@ -52,7 +54,7 @@ Every design can be combined with:
 
 - **Click** the strip for the details panel (Overview / Processes). **Reset** clears min/max/average. **📌** keeps the panel open.
 - **Drag** the strip along the taskbar to move it. Settings → General → *Put the strip back next to the tray* undoes that.
-- Settings are saved in `%APPDATA%\AIBatteryUsageMonitor\settings.ini` when you save them, and again on exit.
+- Settings are saved in `%APPDATA%\UsageMonitor\settings.ini` when you save them, and again on exit.
 
 ## What the AI limits read
 
@@ -70,4 +72,4 @@ All of these are opt-in under Settings → Accounts. Requests go straight to eac
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`AIBatteryUsageMonitor.exe --snapshot <folder>` renders the strip in every design, the panel and each Settings page to PNGs, then exits. It's handy for checking changes.
+`UsageMonitor.exe --snapshot <folder>` renders the strip in every design, the panel and each Settings page to PNGs, then exits. It's handy for checking changes.

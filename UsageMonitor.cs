@@ -1,4 +1,4 @@
-﻿// PulseBar - taskbar system monitor (CPU, network, GPU, disk, battery power, processes, Claude usage)
+﻿// Usage Monitor - taskbar strip for AI plan limits, battery power and system load
 // Plain .NET Framework 4.8 / C# 5 so it compiles with the csc.exe that ships with Windows (native ARM64).
 using System;
 using System.Collections.Generic;
@@ -20,7 +20,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyTitle("AI & Battery Usage Monitor")]
+[assembly: System.Reflection.AssemblyTitle("Usage Monitor")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 namespace UsageMonitor
@@ -33,14 +33,14 @@ namespace UsageMonitor
         public static ClaudeMon Claude;
         public static float Scale = 1f;
         public static string SnapshotDir;
-        public const string AppName = "AI & Battery Usage Monitor";
+        public const string AppName = "Usage Monitor";
 
         [STAThread]
         static void Main(string[] args)
         {
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
-            var mtx = new Mutex(true, SnapshotDir != null ? "AIBatteryUsageMonitor_Snap" : "AIBatteryUsageMonitor_SingleInstance", out created);
+            var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
             if (!created) return;
             try { Native.SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
@@ -95,8 +95,8 @@ namespace UsageMonitor
         public string Windows = "both";         // both | 5h | 7d
         public int Segs = 10;
 
-        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AIBatteryUsageMonitor"); } }
-        static string OldDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PulseBar"); } }
+        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "UsageMonitor"); } }
+        static readonly string[] OldNames = { "AIBatteryUsageMonitor", "PulseBar" };
         static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
 
         static bool IsId(string id) { return Catalog.Any(c => c[0] == id); }
@@ -165,9 +165,13 @@ namespace UsageMonitor
         {
             try
             {
-                // carry settings over from the old "PulseBar" name
-                string old = Path.Combine(OldDir, "settings.ini");
-                if (!File.Exists(FilePath) && File.Exists(old)) { Directory.CreateDirectory(Dir); File.Copy(old, FilePath); }
+                // carry settings over from the app's older names
+                if (!File.Exists(FilePath))
+                    foreach (var n in OldNames)
+                    {
+                        string old = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), n, "settings.ini");
+                        if (File.Exists(old)) { Directory.CreateDirectory(Dir); File.Copy(old, FilePath); break; }
+                    }
                 if (File.Exists(FilePath)) return FromLines(File.ReadAllLines(FilePath));
             }
             catch (Exception ex) { Sampler.Log("settings load: " + ex); }
@@ -180,7 +184,7 @@ namespace UsageMonitor
         }
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunName = "AIBatteryUsageMonitor";
+        const string RunName = "UsageMonitor";
         public static bool StartWithWindows
         {
             get { try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null; } catch { return false; } }
@@ -190,7 +194,7 @@ namespace UsageMonitor
                 {
                     using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                     {
-                        k.DeleteValue("PulseBar", false);
+                        foreach (var n in OldNames) k.DeleteValue(n, false);
                         if (value) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
                         else k.DeleteValue(RunName, false);
                     }
@@ -710,7 +714,7 @@ namespace UsageMonitor
             var req = (HttpWebRequest)WebRequest.Create("https://api.anthropic.com/api/oauth/usage");
             req.Headers["Authorization"] = "Bearer " + tok;
             req.Headers["anthropic-beta"] = "oauth-2025-04-20";
-            req.UserAgent = "AIBatteryUsageMonitor/1.0"; req.Accept = "application/json"; req.Timeout = 15000;
+            req.UserAgent = "UsageMonitor/1.0"; req.Accept = "application/json"; req.Timeout = 15000;
             string body;
             try
             {
@@ -1216,6 +1220,13 @@ namespace UsageMonitor
         }
         public static Icon MakeIcon()
         {
+            // the real icon is baked into the exe by build.ps1; the drawn one below is only a fallback
+            try
+            {
+                var st = typeof(Draw).Assembly.GetManifestResourceStream("UsageMonitor.ico");
+                if (st != null) using (st) return new Icon(st, SystemInformation.SmallIconSize);
+            }
+            catch { }
             int n = 32;
             using (var bmp = new Bitmap(n, n))
             {
