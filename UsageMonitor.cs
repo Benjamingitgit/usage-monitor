@@ -1909,7 +1909,8 @@ namespace UsageMonitor
                     if (dragging) x = Left;
                     else if (C.OffsetX >= 0) x = tb.Left + C.OffsetX;
                     else x = trayLeft - w - S(6);
-                    x = Math.Max(tb.Left, Math.Min(tb.Right - w, x));
+                    // never over the tray and clock, so it can always be grabbed again
+                    x = Math.Max(tb.Left, Math.Min(Math.Min(tb.Right, trayLeft - S(4)) - w, x));
                 }
                 else
                 {
@@ -2839,6 +2840,19 @@ namespace UsageMonitor
         void BuildGeneral()
         {
             var p = Page("general");
+            p.Controls.Add(Head("Position"));
+            p.Controls.Add(Note("Drag the strip along the taskbar to move it. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
+            var back = new HdrButton("Reset position") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, S(4), 0, S(6)) };
+            var backFlash = new System.Windows.Forms.Timer { Interval = 1600 };
+            backFlash.Tick += (s, e) => { backFlash.Stop(); back.Text = "Reset position"; back.Invalidate(); };
+            back.Click += (s, e) =>
+            {
+                w.OffsetX = -1; Program.Cfg.OffsetX = -1; Program.Cfg.Save();
+                bar.ApplySettings(); Changed();
+                back.Text = "Moved back  ✓"; back.Invalidate(); backFlash.Stop(); backFlash.Start();
+            };
+            p.Controls.Add(back);
+
             p.Controls.Add(Head("General"));
             string cur = w.Interval <= 500 ? "500" : w.Interval <= 1000 ? "1000" : w.Interval <= 2000 ? "2000" : "5000";
             p.Controls.Add(Seg("Refresh", new[] { new[] { "500", "0.5 s" }, new[] { "1000", "1 s" }, new[] { "2000", "2 s" }, new[] { "5000", "5 s" } }, cur, v => w.Interval = int.Parse(v)));
@@ -2846,10 +2860,7 @@ namespace UsageMonitor
             p.Controls.Add(startup);
             p.Controls.Add(Check("Group processes with the same name (like Task Manager)", w.Group, v => w.Group = v));
             p.Controls.Add(Check("Hide while a full-screen app is in front", w.HideFullscreen, v => w.HideFullscreen = v));
-            var back = new HdrButton("Put the strip back next to the tray") { Back = T.Bg, Font = Font, Size = new Size(S(260), S(32)), Margin = new Padding(0, S(10), 0, 0) };
-            back.Paint += (s, e) => { using (var pen = new Pen(T.Line)) using (var path = Draw.Round(new RectangleF(0, 0, back.Width - 1, back.Height - 1), S(5))) { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.DrawPath(pen, path); } };
-            back.Click += (s, e) => { w.OffsetX = -1; Changed(); };
-            p.Controls.Add(back);
+
             p.Controls.Add(Note(" "));
             p.Controls.Add(Note(Program.AppName + " · settings are kept in " + Settings.Dir));
         }
