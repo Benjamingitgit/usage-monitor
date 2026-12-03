@@ -54,7 +54,8 @@ Every design can be combined with:
 ## Using it
 
 - **Click** the strip for the details panel (Overview / Processes). **Reset** clears min/max/average. **📌** keeps the panel open.
-- **Drag** the strip along the taskbar to move it. Settings → General → *Put the strip back next to the tray* undoes that.
+- **Drag** the strip along the taskbar to move it. Settings → General → **Reset position** puts it back next to the clock.
+- **Free up memory** (Settings → General, or right-click the strip) does what RAMMap's *Empty Standby List* and *Empty Working Sets* do, then shows how much was freed. Windows asks for admin permission each time.
 - Settings are saved in `%APPDATA%\UsageMonitor\settings.ini` when you save them, and again on exit.
 
 ## What the AI limits read

@@ -38,6 +38,7 @@ namespace UsageMonitor
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--purge-memory") { Environment.Exit(MemoryTool.Purge()); return; }
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
             var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
@@ -1389,6 +1390,8 @@ namespace UsageMonitor
             menu.Items.Add("Show details", null, (s, e) => ToggleDetail(true));
             menu.Items.Add("Reset power / stats", null, (s, e) => Program.Sys.Reset());
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
+            menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
+                MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
             menu.Items.Add("Put back next to the tray", null, (s, e) => { Program.Cfg.OffsetX = -1; Program.Cfg.Save(); Tick(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
@@ -2509,6 +2512,85 @@ namespace UsageMonitor
         }
     }
 
+    // Same operations as RAMMap's "Empty Working Sets", "Empty Modified Page List" and "Empty Standby List".
+    static class MemoryTool
+    {
+        [DllImport("ntdll.dll")] static extern int NtSetSystemInformation(int infoClass, ref int info, int length);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string system, string name, out long luid);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokenPriv state, int len, IntPtr prev, IntPtr retLen);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)] struct TokenPriv { public int Count; public long Luid; public int Attr; }
+        const int SystemMemoryListInformation = 80;
+        const int EmptyWorkingSets = 2, FlushModifiedList = 3, PurgeStandbyList = 4;
+
+        static void Enable(string name)
+        {
+            IntPtr tok;
+            if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x20 | 0x8, out tok)) return;
+            try
+            {
+                long luid; if (!LookupPrivilegeValue(null, name, out luid)) return;
+                var tp = new TokenPriv { Count = 1, Luid = luid, Attr = 2 /* enabled */ };
+                AdjustTokenPrivileges(tok, false, ref tp, Marshal.SizeOf(typeof(TokenPriv)), IntPtr.Zero, IntPtr.Zero);
+            }
+            finally { CloseHandle(tok); }
+        }
+
+        // runs in the elevated copy; exit code has a bit set for each step Windows refused
+        public static int Purge()
+        {
+            Enable("SeProfileSingleProcessPrivilege"); Enable("SeIncreaseQuotaPrivilege");
+            int fails = 0;
+            foreach (var step in new[] { EmptyWorkingSets, FlushModifiedList, PurgeStandbyList })
+            {
+                int cmd = step;
+                if (NtSetSystemInformation(SystemMemoryListInformation, ref cmd, 4) != 0) fails |= 1 << step;
+            }
+            return fails;
+        }
+
+        static double FreeBytes()
+        {
+            try { using (var pc = new PerformanceCounter("Memory", "Free & Zero Page List Bytes")) return pc.NextValue(); } catch { return double.NaN; }
+        }
+        static int InUse() { var m = new Native.MEMORYSTATUSEX(); Native.GlobalMemoryStatusEx(m); return (int)m.dwMemoryLoad; }
+
+        public static void Run(Control ui, Action<string, bool> done)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg; bool ok = false;
+                double f0 = FreeBytes(); int u0 = InUse();
+                try
+                {
+                    var psi = new ProcessStartInfo(Application.ExecutablePath, "--purge-memory") { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+                    using (var p = Process.Start(psi))
+                    {
+                        if (!p.WaitForExit(60000)) { msg = "Windows is taking a long time; try again in a moment."; }
+                        else
+                        {
+                            int code = p.ExitCode;
+                            Thread.Sleep(700);
+                            double f1 = FreeBytes(); int u1 = InUse();
+                            if (code == ((1 << EmptyWorkingSets) | (1 << FlushModifiedList) | (1 << PurgeStandbyList)))
+                                msg = "Windows refused the request (it needs admin rights).";
+                            else
+                            {
+                                ok = true;
+                                msg = "Free memory " + F.Bytes(f0) + " → " + F.Bytes(f1) + "  ·  RAM in use " + u0 + "% → " + u1 + "%";
+                                if (code != 0) msg += "  (one step was skipped)";
+                            }
+                        }
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex) { msg = ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK (admin) to clear memory." : "Couldn't run: " + ex.Message; }
+                catch (Exception ex) { msg = "Couldn't run: " + ex.Message; }
+                try { ui.BeginInvoke((Action)(() => done(msg, ok))); } catch { }
+            });
+        }
+    }
+
     class Slider : Control
     {
         public int Min, Max = 100, Value;
@@ -2852,6 +2934,19 @@ namespace UsageMonitor
                 back.Text = "Moved back  ✓"; back.Invalidate(); backFlash.Stop(); backFlash.Start();
             };
             p.Controls.Add(back);
+
+            p.Controls.Add(Head("Memory"));
+            p.Controls.Add(Note("Clears Windows' standby cache and trims every app's memory, like RAMMap's \u201cEmpty Standby List\u201d and \u201cEmpty Working Sets\u201d. Windows asks for admin permission each time. Apps can feel a little slower for a moment while they reload what they need."));
+            var mem = new HdrButton("Free up memory") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, S(4), 0, S(4)) };
+            var memLbl = Note("");
+            bool memBusy = false;
+            mem.Click += (s, e) =>
+            {
+                if (memBusy) return;
+                memBusy = true; mem.Text = "Freeing…"; mem.Invalidate(); memLbl.Text = "";
+                MemoryTool.Run(this, (msg, ok) => { memBusy = false; mem.Text = "Free up memory"; mem.Invalidate(); memLbl.Text = msg; memLbl.ForeColor = ok ? T.Text : T.Amber; });
+            };
+            p.Controls.Add(mem); p.Controls.Add(memLbl);
 
             p.Controls.Add(Head("General"));
             string cur = w.Interval <= 500 ? "500" : w.Interval <= 1000 ? "1000" : w.Interval <= 2000 ? "2000" : "5000";
