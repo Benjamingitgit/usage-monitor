@@ -66,7 +66,7 @@ namespace UsageMonitor
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
             new[]{"net","Network  ↓ / ↑"},
-            new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"},
+            new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
             new[]{"claude","Claude"}, new[]{"codex","ChatGPT / Codex"}, new[]{"gemini","Gemini (Antigravity)"} };
 
@@ -383,9 +383,11 @@ namespace UsageMonitor
             if (weight <= 0) return;
             if (double.IsNaN(Min) || v < Min) Min = v;
             if (double.IsNaN(Max) || v > Max) Max = v;
-            sum += v * weight; w += weight;
+            sum += v * weight; w += weight; sumAll += v * weight; wAll += weight;
         }
+        double sumAll, wAll;
         public double Avg { get { return w > 0 ? sum / w : double.NaN; } }
+        public double AllAvg { get { return wAll > 0 ? sumAll / wAll : double.NaN; } }   // Reset() leaves this alone
         public void Reset() { Min = Max = double.NaN; sum = w = 0; }
     }
 
@@ -414,6 +416,8 @@ namespace UsageMonitor
         public double RateW = double.NaN, Volt = double.NaN, RemainWh = double.NaN, FullWh = double.NaN, DesignWh = double.NaN, Level = double.NaN;
         public Stat sRate = new Stat(), sVolt = new Stat(), sRemain = new Stat(), sLevel = new Stat(), sCpu = new Stat(), sGpu = new Stat(), sRam = new Stat(), sDown = new Stat(), sUp = new Stat();
         public DateTime ResetAt = DateTime.Now;
+        public readonly DateTime StartAt = DateTime.Now;
+        public double DrawnAll, ChargedAll;
         public double DrawnWh, ChargedWh;
         public Ring hCpu = new Ring(300), hRam = new Ring(300), hGpu = new Ring(300), hDisk = new Ring(300), hDown = new Ring(300), hUp = new Ring(300), hPow = new Ring(300);
         public List<ProcInfo> Procs = new List<ProcInfo>();
@@ -655,7 +659,7 @@ namespace UsageMonitor
                 if (has)
                 {
                     sRate.Add(RateW, dt); sVolt.Add(Volt, dt); sRemain.Add(RemainWh, dt); sLevel.Add(Level, dt);
-                    if (dt > 0) { if (RateW < 0) DrawnWh += -RateW * dt / 3600; else ChargedWh += RateW * dt / 3600; }
+                    if (dt > 0) { if (RateW < 0) { DrawnWh += -RateW * dt / 3600; DrawnAll += -RateW * dt / 3600; } else { ChargedWh += RateW * dt / 3600; ChargedAll += RateW * dt / 3600; } }
                     hPow.Add(-RateW);
                 }
                 hCpu.Add(Cpu); hRam.Add(Ram); hGpu.Add(Gpu); hDisk.Add(Disk); hDown.Add(Down); hUp.Add(Up);
@@ -1485,7 +1489,7 @@ namespace UsageMonitor
         class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
 
         void Fonts()
         {
@@ -1692,9 +1696,9 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1772,13 +1776,13 @@ namespace UsageMonitor
                             multi(gr);
                             break;
                         }
-                    case "power": case "pavg": case "pmin": case "pmax":
+                    case "power": case "pavg": case "pmin": case "pmax": case "pall":
                         {
                             if (!s.HasBattery) break;
                             // shown as draw: positive while on battery, "+" and green while charging.
                             // session min/max are of the draw, so MAX = hungriest moment, MIN = lightest.
-                            double rate = id == "power" ? s.RateW : id == "pavg" ? s.AvgRate : id == "pmin" ? s.MaxRate : s.MinRate;
-                            string lab = id == "power" ? "PWR" : id == "pavg" ? "AVG" : id == "pmin" ? "MIN" : "MAX";
+                            double rate = id == "power" ? s.RateW : id == "pavg" ? s.AvgRate : id == "pall" ? s.AllRate : id == "pmin" ? s.MaxRate : s.MinRate;
+                            string lab = id == "power" ? "PWR" : id == "pavg" ? "AVG" : id == "pall" ? "ALL" : id == "pmin" ? "MIN" : "MAX";
                             string val; Color vc = Color.Empty;
                             if (double.IsNaN(rate)) val = "—";
                             else if (rate > 0.05) { val = "+" + rate.ToString("F1", CultureInfo.InvariantCulture) + " W"; vc = T.Green; }
@@ -2310,7 +2314,7 @@ namespace UsageMonitor
 
                 // ---- battery + stats table
                 var since = DateTime.Now - s.ResetAt;
-                Sec("Power & stats", "since reset " + F.Clock(since) + " (" + s.ResetAt.ToString("HH:mm:ss") + ")");
+                Sec("Power & stats", "session " + F.Clock(since) + "  ·  open " + F.Clock(DateTime.Now - s.StartAt));
                 int top = y;
                 int rowH = S(21);
                 var rows = new List<Tuple<string, Stat, Func<double, string>>>();
@@ -2329,18 +2333,18 @@ namespace UsageMonitor
 
                 int cardH = rowH * (rows.Count + 1) + S(12);
                 Draw.FillRound(g, new Rectangle(p, y, W - 2 * p, cardH), S(8), T.Card);
-                int lx = p + S(10), colW = (W - 2 * p - S(20) - S(92)) / 4, cx0 = lx + S(92);
-                string[] heads = { "Current", "Min", "Max", "Average" };
+                int lx = p + S(10), colW = (W - 2 * p - S(20) - S(84)) / 5, cx0 = lx + S(84);
+                string[] heads = { "Current", "Min", "Max", "Session avg", "Since open" };
                 y += S(6);
-                for (int i = 0; i < 4; i++) Draw.TextR(g, heads[i], fSmall, T.Dim, cx0 + colW * (i + 1), y + S(3));
+                for (int i = 0; i < 5; i++) Draw.TextR(g, heads[i], fSmall, T.Dim, cx0 + colW * (i + 1), y + S(3));
                 y += rowH;
                 foreach (var r in rows)
                 {
                     using (var pen = new Pen(T.Line)) g.DrawLine(pen, lx, y, W - p - S(10), y);
                     Draw.Text(g, r.Item1, fLbl, T.Dim, lx, y + S(3));
                     var st = r.Item2;
-                    double[] vals = { st.Cur, st.Min, st.Max, st.Avg };
-                    for (int i = 0; i < 4; i++) Draw.TextR(g, r.Item3(vals[i]), i == 0 ? fVal : fLbl, i == 0 ? T.Text : T.Dim, cx0 + colW * (i + 1), y + S(3));
+                    double[] vals = { st.Cur, st.Min, st.Max, st.Avg, st.AllAvg };
+                    for (int i = 0; i < 5; i++) Draw.TextR(g, r.Item3(vals[i]), i == 0 ? fVal : fLbl, i == 0 ? T.Text : T.Dim, cx0 + colW * (i + 1), y + S(3));
                     y += rowH;
                 }
                 y = top + cardH + S(8);
@@ -2351,7 +2355,8 @@ namespace UsageMonitor
                     var facts = new List<KeyValuePair<string, string>>();
                     string src = s.OnAC ? (s.Charging ? "Plugged in · charging" : "Plugged in") : "On battery";
                     facts.Add(new KeyValuePair<string, string>("Power source", src));
-                    facts.Add(new KeyValuePair<string, string>("Energy used since reset", F.Num(s.DrawnWh, 3) + " Wh" + (s.ChargedWh > 0.0005 ? "  ·  charged " + F.Num(s.ChargedWh, 3) + " Wh" : "")));
+                    facts.Add(new KeyValuePair<string, string>("Energy used this session", F.Num(s.DrawnWh, 3) + " Wh" + (s.ChargedWh > 0.0005 ? "  ·  charged " + F.Num(s.ChargedWh, 3) + " Wh" : "")));
+                    facts.Add(new KeyValuePair<string, string>("Energy used since open", F.Num(s.DrawnAll, 3) + " Wh" + (s.ChargedAll > 0.0005 ? "  ·  charged " + F.Num(s.ChargedAll, 3) + " Wh" : "")));
                     if (s.RateW < -0.05)
                     {
                         string t = F.Dur(TimeSpan.FromHours(s.RemainWh / -s.RateW)) + " at current";
