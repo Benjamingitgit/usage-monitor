@@ -64,7 +64,9 @@ namespace UsageMonitor
         // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
-            new[]{"net","Network  ↓ / ↑"}, new[]{"power","Battery power (W)"}, new[]{"battery","Battery level & time left"},
+            new[]{"net","Network  ↓ / ↑"},
+            new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"},
+            new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
             new[]{"claude","Claude"}, new[]{"codex","ChatGPT / Codex"}, new[]{"gemini","Gemini (Antigravity)"} };
 
         // strip designs (id, name, one-line description)
@@ -76,7 +78,7 @@ namespace UsageMonitor
             new[]{"cards","Cards","Each group on its own soft tile"},
             new[]{"minimal","Minimal","Numbers only, nothing else"} };
 
-        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
@@ -94,6 +96,10 @@ namespace UsageMonitor
         public string ResetFmt = "countdown";   // countdown | clock | off
         public string Windows = "both";         // both | 5h | 7d
         public int Segs = 10;
+        // sizes (percent of the design's own default, or pixels for cards)
+        public int GaugePct = 100, GapPct = 100, LinePct = 100;
+        public int CardH = 76, CardPad = 10, CardRadius = 6, CardAlpha = 10;
+        public bool CardBorder = true;
 
         public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "UsageMonitor"); } }
         static readonly string[] OldNames = { "AIBatteryUsageMonitor", "PulseBar" };
@@ -118,13 +124,17 @@ namespace UsageMonitor
                 "claudeplan=" + B(ClaudePlan), "codexplan=" + B(CodexPlan), "geminiplan=" + B(GeminiPlan), "claudelocal=" + B(ClaudeLocal),
                 "group=" + B(Group), "hidefullscreen=" + B(HideFullscreen),
                 "design=" + Design, "colormode=" + ColorMode, "textsize=" + TextSize, "sysgauges=" + B(SysGauges),
-                "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs };
+                "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs,
+                "gaugepct=" + GaugePct, "gappct=" + GapPct, "linepct=" + LinePct,
+                "cardh=" + CardH, "cardpad=" + CardPad, "cardradius=" + CardRadius, "cardalpha=" + CardAlpha, "cardborder=" + B(CardBorder),
+                "ver=2" };
         }
         static string B(bool b) { return b ? "1" : "0"; }
 
         public static Settings FromLines(IEnumerable<string> lines)
         {
             var s = new Settings();
+            bool sawVer = false;
             foreach (var line in lines)
             {
                 int i = line.IndexOf('='); if (i < 1) continue;
@@ -152,8 +162,29 @@ namespace UsageMonitor
                     case "resetfmt": if (v == "countdown" || v == "clock" || v == "off") s.ResetFmt = v; break;
                     case "windows": if (v == "both" || v == "5h" || v == "7d") s.Windows = v; break;
                     case "segs": int.TryParse(v, out s.Segs); break;
+                    case "gaugepct": int.TryParse(v, out s.GaugePct); break;
+                    case "gappct": int.TryParse(v, out s.GapPct); break;
+                    case "linepct": int.TryParse(v, out s.LinePct); break;
+                    case "cardh": int.TryParse(v, out s.CardH); break;
+                    case "cardpad": int.TryParse(v, out s.CardPad); break;
+                    case "cardradius": int.TryParse(v, out s.CardRadius); break;
+                    case "cardalpha": int.TryParse(v, out s.CardAlpha); break;
+                    case "cardborder": s.CardBorder = b; break;
+                    case "ver": sawVer = true; break;
                 }
             }
+            if (!sawVer)
+            {
+                // version 2 added session power stats; put them right after "power" for people upgrading
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    int i = lst.IndexOf("power");
+                    if (i >= 0 && !lst.Contains("pavg")) { lst.Insert(i + 1, "session"); lst.Insert(i + 1, "pavg"); }
+                }
+            }
+            s.GaugePct = Math.Max(40, Math.Min(250, s.GaugePct)); s.GapPct = Math.Max(30, Math.Min(250, s.GapPct)); s.LinePct = Math.Max(80, Math.Min(140, s.LinePct));
+            s.CardH = Math.Max(50, Math.Min(100, s.CardH)); s.CardPad = Math.Max(2, Math.Min(24, s.CardPad));
+            s.CardRadius = Math.Max(0, Math.Min(16, s.CardRadius)); s.CardAlpha = Math.Max(2, Math.Min(60, s.CardAlpha));
             if (s.Interval < 250) s.Interval = 1000;
             if (s.Segs < 3 || s.Segs > 20) s.Segs = 10;
             return s;
@@ -956,10 +987,61 @@ namespace UsageMonitor
             catch (WebException ex) { var r = ex.Response as HttpWebResponse; code = r == null ? -1 : (int)r.StatusCode; return null; }
         }
 
+        // Antigravity's own CLI: `agy usage --json` prints the same quota groups the app shows. No keys, no token handling.
+        static string FindAgy()
+        {
+            var c = new List<string> {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "agy", "bin", "agy.exe"),
+                Path.Combine(Home, ".gemini", "bin", "agy.exe") };
+            foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+                if (d.Trim().Length > 0) try { c.Add(Path.Combine(d.Trim(), "agy.exe")); } catch { }
+            return c.FirstOrDefault(File.Exists);
+        }
+
+        List<Limit> AgyUsage(string exe, out string err)
+        {
+            err = null;
+            var psi = new ProcessStartInfo(exe, "usage --json")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Home
+            };
+            using (var p = Process.Start(psi))
+            {
+                var outTask = p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } err = "agy usage timed out."; return null; }
+                string o = outTask.Result;
+                int i = o.IndexOf('{');
+                if (i < 0) { err = "agy usage gave no data" + (p.ExitCode != 0 ? " (exit " + p.ExitCode + ")" : "") + "."; return null; }
+                var d = js.DeserializeObject(o.Substring(i)) as Dictionary<string, object>;
+                string status = Str(d, "status");
+                if (status.Length > 0 && status != "SUCCESS") { err = "agy: " + (Str(d, "response").Length > 0 ? Str(d, "response").Trim() : status); return null; }
+                var cmd = d != null && d.ContainsKey("command") ? d["command"] as Dictionary<string, object> : null;
+                var data = cmd != null && cmd.ContainsKey("data") ? cmd["data"] as Dictionary<string, object> : null;
+                var list = ParseGroups(data != null && data.ContainsKey("groups") ? data["groups"] as object[] : null);
+                if (list == null) err = "agy usage didn't include quota groups — try signing in to Antigravity.";
+                return list;
+            }
+        }
+
         void FetchGemini()
         {
+            string agyErr = null;
+            string agy = FindAgy();
+            if (agy != null)
+            {
+                List<Limit> al = null;
+                try { al = AgyUsage(agy, out agyErr); } catch (Exception ex) { agyErr = "agy: " + ex.Message; }
+                if (al != null)
+                {
+                    lock (Lock) { GeminiLimits = al; GeminiStatus = al.Count == 0 ? "No Gemini limits reported for this account." : ""; GeminiUpdated = DateTime.Now; }
+                    return;
+                }
+                Sampler.Log("gemini via agy failed: " + agyErr);
+            }
+
             string blob = ReadCredential("gemini:antigravity");
-            if (blob == null) { lock (Lock) GeminiStatus = "No Antigravity login found on this PC."; return; }
+            if (blob == null) { lock (Lock) GeminiStatus = agyErr ?? "Install Antigravity's agy CLI or sign in to Antigravity."; return; }
             var root = js.DeserializeObject(blob.Trim('\0', ' ', '\r', '\n')) as Dictionary<string, object>;
             var tk = root != null && root.ContainsKey("token") ? root["token"] as Dictionary<string, object> : root;
             if (tk == null) { lock (Lock) GeminiStatus = "Couldn't read the Antigravity login."; return; }
@@ -1017,23 +1099,35 @@ namespace UsageMonitor
 
         static double UsedPct(Dictionary<string, object> d)
         {
-            if (d == null || !d.ContainsKey("remainingFraction") || d["remainingFraction"] == null) return 0;
-            double rf = Convert.ToDouble(d["remainingFraction"], CultureInfo.InvariantCulture);
+            string k = d == null ? null : d.ContainsKey("remainingFraction") ? "remainingFraction" : d.ContainsKey("remaining_fraction") ? "remaining_fraction" : null;
+            if (k == null || d[k] == null) return 0;
+            double rf = Convert.ToDouble(d[k], CultureInfo.InvariantCulture);
             return (1 - Math.Max(0, Math.Min(1, rf))) * 100;
         }
         static DateTime? ResetOf(Dictionary<string, object> d)
         {
+            string v = Str(d, "resetTime");
             DateTime t;
-            if (d != null && d.ContainsKey("resetTime") && d["resetTime"] is string &&
-                DateTime.TryParse((string)d["resetTime"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) return t.ToLocalTime();
-            return null;
+            if (v.Length > 0 && DateTime.TryParse(v, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t) && t.Year > 2000) return t.ToLocalTime();
+            return null;   // unused pools report 1970
+        }        static readonly Dictionary<string, string> Alias = new Dictionary<string, string> {
+            { "displayName", "name" }, { "bucketId", "id" }, { "resetTime", "reset_time" }, { "remainingFraction", "remaining_fraction" } };
+        static string Str(Dictionary<string, object> d, string k)
+        {
+            if (d == null) return "";
+            if (d.ContainsKey(k) && d[k] != null) return Convert.ToString(d[k], CultureInfo.InvariantCulture);
+            string a; if (Alias.TryGetValue(k, out a) && d.ContainsKey(a) && d[a] != null) return Convert.ToString(d[a], CultureInfo.InvariantCulture);
+            return "";
         }
-        static string Str(Dictionary<string, object> d, string k) { return d != null && d.ContainsKey(k) && d[k] != null ? Convert.ToString(d[k]) : ""; }
 
         List<Limit> ParseSummary(string json)
         {
             var d = js.DeserializeObject(json) as Dictionary<string, object>;
-            var groups = d != null && d.ContainsKey("groups") ? d["groups"] as object[] : null;
+            return ParseGroups(d != null && d.ContainsKey("groups") ? d["groups"] as object[] : null);
+        }
+
+        List<Limit> ParseGroups(object[] groups)
+        {
             if (groups == null) return null;
             Dictionary<string, object> gemini = null, argon = null;
             var named = new List<Dictionary<string, object>>();
@@ -1327,7 +1421,7 @@ namespace UsageMonitor
                 Render();
                 UpdateTray();
                 if (detail != null && !detail.IsDisposed && detail.Visible) detail.RefreshData();
-                if (Program.SnapshotDir != null && ++snapTicks == 14) Snapshot();
+                if (Program.SnapshotDir != null && ++snapTicks == 22) Snapshot();
             }
             catch (Exception ex) { Sampler.Log("bar: " + ex); }
         }
@@ -1357,6 +1451,7 @@ namespace UsageMonitor
             {
                 sfm.ShowPage(pg); Application.DoEvents();
                 using (var bmp = new Bitmap(sfm.Width, sfm.Height)) { sfm.DrawToBitmap(bmp, new Rectangle(0, 0, sfm.Width, sfm.Height)); bmp.Save(Path.Combine(Program.SnapshotDir, "settings_" + pg + ".png")); }
+                if (pg == "design") { sfm.ScrollToEnd(); Application.DoEvents(); using (var bmp = new Bitmap(sfm.Width, sfm.Height)) { sfm.DrawToBitmap(bmp, new Rectangle(0, 0, sfm.Width, sfm.Height)); bmp.Save(Path.Combine(Program.SnapshotDir, "settings_design_end.png")); } }
             }
             sfm.Close();
             File.WriteAllText(Path.Combine(Program.SnapshotDir, "pos.txt"), Bounds.ToString() + " iconsRight=" + TaskbarProbe.IconsRight);
@@ -1387,7 +1482,7 @@ namespace UsageMonitor
         class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh; public bool HasBattery, OnAC; }
+        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
 
         void Fonts()
         {
@@ -1408,9 +1503,9 @@ namespace UsageMonitor
         {
             switch (gauge)
             {
-                case "segments": { int n = SegCount; float sw = S(tight ? 3.5f : 5), sg = S(1.5f); return n * sw + (n - 1) * sg; }
-                case "pills": return S(tight ? 34 : 48);
-                case "dots": return 5 * S(6) + 4 * S(3);
+                case "segments": { int n = SegCount; float sw = S((tight ? 3.5f : 5) * GK), sg = S(1.5f); return n * sw + (n - 1) * sg; }
+                case "pills": return S((tight ? 34 : 48) * GK);
+                case "dots": return 5 * S(6) + 4 * S(3 * GK);
                 case "rings": return S(13);
             }
             return 0;
@@ -1435,7 +1530,7 @@ namespace UsageMonitor
             {
                 case "segments":
                     {
-                        int n = SegCount; float sw = S(tight ? 3.5f : 5), sg = S(1.5f), h = S(9), y = cy - h / 2, rad = S(1.75f);
+                        int n = SegCount; float sw = S((tight ? 3.5f : 5) * GK), sg = S(1.5f), h = S(9), y = cy - h / 2, rad = S(1.75f);
                         double filled = f * n;
                         for (int i = 0; i < n; i++)
                         {
@@ -1461,7 +1556,7 @@ namespace UsageMonitor
                     }
                 case "dots":
                     {
-                        float d = S(6), gp = S(3); double filled = f * 5;
+                        float d = S(6), gp = S(3 * GK); double filled = f * 5;
                         for (int i = 0; i < 5; i++)
                         {
                             var rc = new RectangleF(x + i * (d + gp), cy - d / 2, d, d);
@@ -1483,13 +1578,72 @@ namespace UsageMonitor
             }
         }
 
+        float GK { get { return Math.Max(0.4f, C.GaugePct / 100f); } }
+        float IconSz { get { return S(14) * (fText == null ? 1f : fText.SizeInPoints / 9f); } }
+
+        // Small vector marks for each AI, drawn so they stay crisp at any size.
+        void DrawBrand(Graphics g, string id, RectangleF r, Color col)
+        {
+            var st = g.Save(); g.SmoothingMode = SmoothingMode.AntiAlias;
+            float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, z = r.Width;
+            bool brand = C.ColorMode != "mono";
+            if (id == "claude")
+            {
+                // radiating spark: 12 tapered rays of uneven length
+                float[] len = { 0.50f, 0.40f, 0.47f, 0.36f, 0.50f, 0.42f, 0.46f, 0.37f, 0.50f, 0.40f, 0.45f, 0.38f };
+                using (var b = new SolidBrush(col))
+                    for (int i = 0; i < 12; i++)
+                    {
+                        double a = (i * 30 + 8) * Math.PI / 180;
+                        float L = len[i] * z, w = 0.085f * z;
+                        double px = -Math.Sin(a), py = Math.Cos(a);
+                        var pts = new[] {
+                            new PointF((float)(cx + px * w * 0.25), (float)(cy + py * w * 0.25)),
+                            new PointF((float)(cx + Math.Cos(a) * L + px * w * 0.5), (float)(cy + Math.Sin(a) * L + py * w * 0.5)),
+                            new PointF((float)(cx + Math.Cos(a) * L - px * w * 0.5), (float)(cy + Math.Sin(a) * L - py * w * 0.5)),
+                            new PointF((float)(cx - px * w * 0.25), (float)(cy - py * w * 0.25)) };
+                        g.FillPolygon(b, pts);
+                        g.FillEllipse(b, (float)(cx + Math.Cos(a) * L) - w / 2, (float)(cy + Math.Sin(a) * L) - w / 2, w, w);
+                    }
+            }
+            else if (id == "codex")
+            {
+                // six interlocking links around a hexagon, like a knot
+                using (var p = new Pen(col, Math.Max(1.2f, 0.09f * z)))
+                    for (int i = 0; i < 6; i++)
+                    {
+                        var t = g.Save();
+                        g.TranslateTransform(cx, cy); g.RotateTransform(i * 60);
+                        using (var path = Draw.Round(new RectangleF(-0.13f * z, -0.47f * z, 0.26f * z, 0.52f * z), 0.13f * z)) g.DrawPath(p, path);
+                        g.Restore(t);
+                    }
+            }
+            else
+            {
+                // four-point sparkle with concave sides; blue -> violet in brand colours
+                float R = 0.5f * z, k = 0.07f * z;
+                using (var path = new GraphicsPath())
+                {
+                    path.AddBezier(cx, cy - R, cx + k, cy - k, cx + k, cy - k, cx + R, cy);
+                    path.AddBezier(cx + R, cy, cx + k, cy + k, cx + k, cy + k, cx, cy + R);
+                    path.AddBezier(cx, cy + R, cx - k, cy + k, cx - k, cy + k, cx - R, cy);
+                    path.AddBezier(cx - R, cy, cx - k, cy - k, cx - k, cy - k, cx, cy - R);
+                    path.CloseFigure();
+                    if (brand)
+                        using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y, r.Width + 1, r.Height + 1), T.C(0x4f8ff7), T.C(0xa77cf0), 45f)) g.FillPath(b, path);
+                    else using (var b = new SolidBrush(col)) g.FillPath(b, path);
+                }
+            }
+            g.Restore(st);
+        }
+
         // ---- one group -> a measured, paintable chip
         Chip Make(Graphics g, Group grp)
         {
             bool card = deco == "cards";
-            float pad = card ? S(tight ? 7 : 10) : 0;
-            float glyphW = grp.Glyph != null ? M(g, grp.Glyph, fGlyph) + S(6) : 0;
-            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : M(g, r.Label, r.LabelIsGlyph ? fGlyph : fText));
+            float pad = card ? S(C.CardPad * (tight ? 0.7f : 1f)) : 0;
+            float glyphW = grp.Glyph != null ? IconSz + S(6) : 0;
+            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fText));
             float labGap = labW > 0 ? S(6) : 0;
             bool gauges = gauge != "none" && grp.Rows.Any(r => r.Gauge);
             float gw = gauges ? GaugeW() + S(6) : 0;
@@ -1502,24 +1656,28 @@ namespace UsageMonitor
                 {
                     if (card)
                     {
-                        var cr = new RectangleF(rc.X, rc.Y + S(6), rc.Width, rc.Height - S(12));
-                        Draw.FillRound(gg, cr, S(6), T.BarDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(160, 255, 255, 255));
-                        using (var path = Draw.Round(cr, S(6))) using (var pen = new Pen(T.BarDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(24, 0, 0, 0))) gg.DrawPath(pen, path);
+                        float ch = rc.Height * C.CardH / 100f;
+                        var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                        float rad = Math.Min(ch / 2f, S(C.CardRadius));
+                        int a = (int)Math.Round(C.CardAlpha * 2.55);
+                        Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
+                        if (C.CardBorder)
+                            using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
                     }
-                    float th = H(gg, fText), lh = Math.Max(S(15), th * 0.98f);
+                    float th = H(gg, fText), lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
                     float top = rc.Y + (rc.Height - lh * grp.Rows.Count) / 2f;
                     float x = rc.X + pad;
                     if (grp.Glyph != null)
                     {
-                        Txt2(gg, grp.Glyph, fGlyph, grp.GlyphColor, x, rc.Y + (rc.Height - H(gg, fGlyph)) / 2f);
+                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), grp.GlyphColor);
                         x += glyphW;
                     }
                     for (int i = 0; i < grp.Rows.Count; i++)
                     {
                         var r = grp.Rows[i];
                         float cy = top + lh * i + lh / 2f;
-                        var lf = r.LabelIsGlyph ? fGlyph : fText;
-                        if (r.Label.Length > 0) Txt2(gg, r.Label, lf, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, lf) / 2f);
+                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), r.LabelColor == Color.Empty ? Lbl : r.LabelColor);
+                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fText, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, fText) / 2f);
                         float vx = x + labW + labGap;
                         if (gauges) { if (r.Gauge) DrawGauge(gg, vx, cy, r); vx += gw; }
                         Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, cy - th / 2f);
@@ -1531,9 +1689,9 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, HasBattery = true };
+            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, HasBattery = s.HasBattery, OnAC = s.OnAC };
+            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1611,33 +1769,44 @@ namespace UsageMonitor
                             multi(gr);
                             break;
                         }
-                    case "power":
+                    case "power": case "pavg": case "pmin": case "pmax":
                         {
                             if (!s.HasBattery) break;
-                            bool chg = s.RateW > 0.05;
-                            string val = double.IsNaN(s.RateW) ? "—" : (chg ? "+" : s.RateW < -0.005 ? "−" : "") + Math.Abs(s.RateW).ToString("F1", CultureInfo.InvariantCulture) + " W";
-                            single(new Row { Label = "PWR", Value = val, Tmpl = "−88.8 W", ValColor = chg ? T.Green : (-s.RateW >= 18 ? T.Amber : Color.Empty) });
+                            // shown as draw: positive while on battery, "+" and green while charging.
+                            // session min/max are of the draw, so MAX = hungriest moment, MIN = lightest.
+                            double rate = id == "power" ? s.RateW : id == "pavg" ? s.AvgRate : id == "pmin" ? s.MaxRate : s.MinRate;
+                            string lab = id == "power" ? "PWR" : id == "pavg" ? "AVG" : id == "pmin" ? "MIN" : "MAX";
+                            string val; Color vc = Color.Empty;
+                            if (double.IsNaN(rate)) val = "—";
+                            else if (rate > 0.05) { val = "+" + rate.ToString("F1", CultureInfo.InvariantCulture) + " W"; vc = T.Green; }
+                            else { val = (-rate).ToString("F1", CultureInfo.InvariantCulture) + " W"; if (-rate >= 18) vc = T.Amber; }
+                            single(new Row { Label = lab, Value = val, Tmpl = "88.8 W", ValColor = vc });
+                            break;
+                        }
+                    case "session":
+                        {
+                            var el = DateTime.Now - s.ResetAt;
+                            single(new Row { Label = "TIME", Value = F.Clock(el), Tmpl = "88:88:88" });
                             break;
                         }
                     case "battery":
                         {
                             if (!s.HasBattery) break;
-                            string left = "";
-                            if (!tight)
-                            {
-                                if (s.RateW < -0.05 && s.RemainWh > 0) { var t = TimeSpan.FromHours(s.RemainWh / -s.RateW); left = string.Format(" · {0}h{1:D2}", (int)t.TotalHours, t.Minutes); }
-                                else if (s.OnAC) left = s.RateW > 0.05 ? " · ⚡" : " · AC";
-                            }
-                            single(new Row { Label = "BAT", Value = F.Pct(s.Level) + left, Tmpl = tight ? "100%" : "100% · 88h88",
-                                             Gauge = C.SysGauges, Frac = s.Level / 100, Used = 1 - s.Level / 100, Accent = s.Level < 15 ? T.Red : s.Level < 30 ? T.Amber : T.M("battery", dk),
-                                             ValColor = s.Level < 15 ? T.Red : s.Level < 30 ? T.Amber : Color.Empty });
+                            // projected life from the session average draw (falls back to the current draw early on)
+                            double draw = s.AvgRate < -0.05 ? -s.AvgRate : (s.RateW < -0.05 ? -s.RateW : double.NaN);
+                            string val;
+                            if (s.RateW > 0.05) val = "charging";
+                            else if (s.OnAC) val = "on AC";
+                            else if (!double.IsNaN(draw) && s.RemainWh > 0) { var t = TimeSpan.FromHours(s.RemainWh / draw); val = string.Format("{0}h {1:D2}m", (int)t.TotalHours, t.Minutes); }
+                            else val = "—";
+                            single(new Row { Label = "LEFT", Value = val, Tmpl = "88h 88m" });
                             break;
                         }
                     case "claude": case "codex": case "gemini":
                         {
                             bool on = id == "claude" ? C.ClaudePlan : id == "codex" ? C.CodexPlan : C.GeminiPlan;
                             Color ac = T.M(id, dk), gc = mono ? Lbl : ac;
-                            string glyph = Glyphs[id];
+                            string glyph = id;   // drawn as the brand icon
                             if (!on)
                             {
                                 if (id != "claude" || !C.ClaudeLocal) break;
@@ -1662,7 +1831,7 @@ namespace UsageMonitor
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 
-        float Gap { get { return deco == "divider" ? S(tight ? 14 : 20) : deco == "cards" ? S(5) : S(tight ? 12 : 18); } }
+        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : deco == "cards" ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
         float Lead { get { return deco == "divider" ? S(12) : S(4); } }
         float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(6); }
 
@@ -2339,6 +2508,43 @@ namespace UsageMonitor
         }
     }
 
+    class Slider : Control
+    {
+        public int Min, Max = 100, Value;
+        public event Action ValueChanged;
+        bool drag, hov;
+        public Slider() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); Cursor = Cursors.Hand; TabStop = true; }
+        float Pad { get { return Program.S(9); } }
+        float Frac { get { return Max == Min ? 0 : (Value - Min) / (float)(Max - Min); } }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.Clear(T.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+            float y = Height / 2f, w = Width - 2 * Pad, h = Program.S(4);
+            Draw.FillRound(g, new RectangleF(Pad, y - h / 2, w, h), h / 2, T.Line);
+            float tx = Pad + w * Frac;
+            Draw.FillRound(g, new RectangleF(Pad, y - h / 2, Math.Max(h, tx - Pad), h), h / 2, T.Accent);
+            float d = Program.S(hov || drag ? 17 : 15);
+            using (var b = new SolidBrush(T.Accent)) g.FillEllipse(b, tx - d / 2, y - d / 2, d, d);
+            using (var b = new SolidBrush(T.Bg)) g.FillEllipse(b, tx - d * 0.22f, y - d * 0.22f, d * 0.44f, d * 0.44f);
+        }
+        void SetFromX(int x)
+        {
+            float f = Math.Max(0, Math.Min(1, (x - Pad) / (Width - 2 * Pad)));
+            int v = Min + (int)Math.Round(f * (Max - Min));
+            if (v != Value) { Value = v; Invalidate(); if (ValueChanged != null) ValueChanged(); }
+        }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { drag = true; Capture = true; SetFromX(e.X); } base.OnMouseDown(e); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (drag) SetFromX(e.X); base.OnMouseMove(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { drag = false; Capture = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnMouseEnter(EventArgs e) { hov = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hov = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int v = Math.Max(Min, Math.Min(Max, Value + (e.Delta > 0 ? 1 : -1)));
+            if (v != Value) { Value = v; Invalidate(); if (ValueChanged != null) ValueChanged(); }
+        }
+    }
+
     class SettingsForm : Form
     {
         class ModItem { public string Id, Name; public override string ToString() { return Name; } }
@@ -2400,10 +2606,12 @@ namespace UsageMonitor
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = S(62), BackColor = T.Bg };
             bottom.Paint += (s, e) => { using (var p = new Pen(T.Line)) e.Graphics.DrawLine(p, 0, 0, bottom.Width, 0); };
             var save = new HdrButton("Save") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f) };
-            var cancel = new HdrButton("Cancel") { Font = new Font("Segoe UI", 9.5f), Back = T.Bg };
+            var cancel = new HdrButton("Close") { Font = new Font("Segoe UI", 9.5f), Back = T.Bg };
             save.SetBounds(ClientSize.Width - S(22) - S(104), S(15), S(104), S(32));
             cancel.SetBounds(save.Left - S(8) - S(96), S(15), S(96), S(32));
-            save.Click += (s, e) => { Apply(); DialogResult = DialogResult.OK; Close(); };
+            var flash = new System.Windows.Forms.Timer { Interval = 1600 };
+            flash.Tick += (s, e) => { flash.Stop(); save.Text = "Save"; save.Invalidate(); };
+            save.Click += (s, e) => { Apply(); save.Text = "Saved  ✓"; save.Invalidate(); flash.Stop(); flash.Start(); };
             cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
             bottom.Controls.Add(save); bottom.Controls.Add(cancel);
 
@@ -2439,6 +2647,8 @@ namespace UsageMonitor
             base.OnFormClosed(e);
         }
 
+        public void ScrollToEnd() { content.AutoScrollPosition = new Point(0, 100000); content.Refresh(); }
+
         public void ShowPage(string id)
         {
             foreach (var kv in pages) kv.Value.Visible = kv.Key == id;
@@ -2456,9 +2666,9 @@ namespace UsageMonitor
             };
             content.Controls.Add(p); pages[id] = p; return p;
         }
-        Label Head(string t) { return new Label { Text = t, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), ForeColor = T.Text, Margin = new Padding(0, S(12), 0, S(4)) }; }
-        Label Sub(string t) { return new Label { Text = t, AutoSize = true, Font = new Font("Segoe UI Semibold", 9.5f), ForeColor = T.Text, Margin = new Padding(0, S(14), 0, S(2)) }; }
-        Label Note(string t) { return new Label { Text = t, AutoSize = true, MaximumSize = new Size(S(560), 0), ForeColor = T.Dim, Margin = new Padding(0, S(2), 0, S(8)) }; }
+        Label Head(string t) { return new Label { Text = t, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), ForeColor = T.Text, Margin = new Padding(0, S(12), 0, S(4)) }; }
+        Label Sub(string t) { return new Label { Text = t, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI Semibold", 9.5f), ForeColor = T.Text, Margin = new Padding(0, S(14), 0, S(2)) }; }
+        Label Note(string t) { return new Label { Text = t, UseMnemonic = false, AutoSize = true, MaximumSize = new Size(S(560), 0), ForeColor = T.Dim, Margin = new Padding(0, S(2), 0, S(8)) }; }
         CheckBox Check(string t, bool v, Action<bool> set)
         {
             var c = new CheckBox { Text = t, Checked = v, AutoSize = true, ForeColor = T.Text, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(2)) };
@@ -2505,6 +2715,39 @@ namespace UsageMonitor
             p.Controls.Add(Seg("Text size", new[] { new[] { "small", "Small" }, new[] { "normal", "Normal" }, new[] { "large", "Large" } }, w.TextSize, v => w.TextSize = v));
             p.Controls.Add(Check("Gauges on CPU, memory, GPU, disk and battery too", w.SysGauges, v => w.SysGauges = v));
             p.Controls.Add(Check("Dark backing behind the strip (helps on light or busy taskbars)", w.Pill, v => w.Pill = v));
+
+            p.Controls.Add(Head("Size & spacing"));
+            p.Controls.Add(Note("Drag to resize. The preview at the top follows along."));
+            Func<int, string> pct = v => v + "%";
+            Func<int, string> px = v => v + " px";
+            AddSlider(p, "Gauge length", 40, 220, w.GaugePct, 100, pct, v => w.GaugePct = v);
+            AddSlider(p, "Space between groups", 30, 250, w.GapPct, 100, pct, v => w.GapPct = v);
+            AddSlider(p, "Row spacing", 80, 140, w.LinePct, 100, pct, v => w.LinePct = v);
+            p.Controls.Add(Sub("Cards"));
+            p.Controls.Add(Note("These shape the tiles in the Cards design."));
+            AddSlider(p, "Card height", 50, 100, w.CardH, 76, pct, v => w.CardH = v);
+            AddSlider(p, "Inner padding", 2, 24, w.CardPad, 10, px, v => w.CardPad = v);
+            AddSlider(p, "Corner roundness", 0, 16, w.CardRadius, 6, px, v => w.CardRadius = v);
+            AddSlider(p, "Tile strength", 2, 60, w.CardAlpha, 10, pct, v => w.CardAlpha = v);
+            p.Controls.Add(Check("Outline around each card", w.CardBorder, v => w.CardBorder = v));
+            var reset = new HdrButton("Reset sizes") { Back = T.Bg, Font = Font, Size = new Size(S(140), S(32)), Margin = new Padding(0, S(10), 0, 0) };
+            reset.Paint += (s, e) => { using (var pen = new Pen(T.Line)) using (var path = Draw.Round(new RectangleF(0, 0, reset.Width - 1, reset.Height - 1), S(5))) { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.DrawPath(pen, path); } };
+            reset.Click += (s, e) => { foreach (var r in resets) r(); Changed(); };
+            p.Controls.Add(reset);
+        }
+
+        readonly List<Action> resets = new List<Action>();
+
+        void AddSlider(FlowLayoutPanel p, string label, int min, int max, int cur, int def, Func<int, string> fmt, Action<int> set)
+        {
+            var row = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = T.Bg, Margin = new Padding(0, S(2), 0, S(2)) };
+            row.Controls.Add(new Label { Text = label, AutoSize = false, Size = new Size(S(160), S(30)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = T.Dim, Margin = Padding.Empty });
+            var sl = new Slider { Min = min, Max = max, Value = cur, Size = new Size(S(280), S(30)), Margin = Padding.Empty };
+            var val = new Label { Text = fmt(cur), AutoSize = false, Size = new Size(S(70), S(30)), TextAlign = ContentAlignment.MiddleRight, ForeColor = T.Text, Margin = Padding.Empty };
+            sl.ValueChanged += () => { set(sl.Value); val.Text = fmt(sl.Value); Changed(); };
+            resets.Add(() => { sl.Value = def; sl.Invalidate(); set(def); val.Text = fmt(def); });
+            row.Controls.Add(sl); row.Controls.Add(val);
+            p.Controls.Add(row);
         }
 
         void BuildLayout()
@@ -2590,7 +2833,7 @@ namespace UsageMonitor
             p.Controls.Add(Note("Uses the Codex login (.codex\\auth.json), the same numbers Codex's /status shows."));
             p.Controls.Add(Sub("Gemini"));
             p.Controls.Add(Check("Show my Gemini limits", w.GeminiPlan, v => { w.GeminiPlan = v; if (v) EnsureShown("gemini"); }));
-            p.Controls.Add(Note("Uses the Antigravity login in Windows Credential Manager. When it needs renewing, the app keys built into Antigravity are used, as CodeZeno's monitor does."));
+            p.Controls.Add(Note("Asks Antigravity's own command-line tool (agy usage), the same numbers the Antigravity app shows. If agy isn't installed, it falls back to the Antigravity login in Windows Credential Manager."));
         }
 
         void BuildGeneral()
@@ -2648,9 +2891,11 @@ namespace UsageMonitor
 
         void Apply()
         {
-            Program.Cfg = w;
-            w.Save();
+            Program.Cfg = w.Clone();   // keep editing our own copy; the strip gets a snapshot
+            Program.Cfg.Save();
             if (startup.Checked != Settings.StartWithWindows) Settings.StartWithWindows = startup.Checked;
+            bar.ApplySettings();
+            Program.Claude.Refresh();
         }
     }
 }

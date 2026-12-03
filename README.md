@@ -5,7 +5,7 @@
 A small Windows taskbar strip for the numbers you actually check:
 
 - **AI plan limits**: Claude, ChatGPT (via the Codex login) and Gemini (via the Antigravity login). Each shows the 5-hour and weekly limits with time until reset.
-- **Battery power** like HWiNFO: charge rate (W), voltage, capacity and level, with **current / min / max / average** since a point you can reset. Also energy used and time left.
+- **Battery power** like HWiNFO: watts now plus the **session average, minimum and maximum**, a **session stopwatch**, and **battery life left** projected from the session average. Reset the session anytime (right-click → Reset). The panel adds voltage, capacity, energy used and min/max/average for everything.
 - **CPU, memory, GPU, disk, network**, plus a Task Manager–style process list with each app's estimated share of battery draw.
 
 It runs natively on ARM64 (Snapdragon) and x64. It's plain .NET Framework 4.8, so it builds with the C# compiler already in Windows, with nothing to download.
@@ -25,7 +25,7 @@ To remove it, run `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`. Ad
 
 ## Designs
 
-Right-click the strip → **Settings**. There's a live preview at the top, and nothing changes until you press Save.
+Right-click the strip → **Settings**. There's a live preview at the top. **Save** applies your changes and keeps the window open.
 
 | Design | Looks like |
 |---|---|
@@ -39,6 +39,7 @@ Right-click the strip → **Settings**. There's a live preview at the top, and n
 Every design can be combined with:
 - **Colours**: brand (each AI in its own colour), monochrome, or traffic light (green → amber → red as a limit fills).
 - **Text size**: small, normal or large.
+- **Size & spacing** sliders: gauge length, space between groups, row spacing. Plus for Cards: card height, inner padding, corner roundness, tile strength and outline.
 - Gauges on system metrics.
 - A dark backing behind the strip.
 
@@ -64,7 +65,7 @@ All of these are opt-in under Settings → Accounts. Requests go straight to eac
 |---|---|---|
 | Claude | Claude Code's `~/.claude/.credentials.json` | `api.anthropic.com/api/oauth/usage` |
 | ChatGPT | Codex's `~/.codex/auth.json` | `chatgpt.com/backend-api/wham/usage` |
-| Gemini | Antigravity's login in Windows Credential Manager (`gemini:antigravity`) | Google's Cloud Code quota service. When the login needs renewing, it uses the app keys built into the installed Antigravity. |
+| Gemini | Antigravity's CLI: runs `agy usage --json`, the same numbers the Antigravity app shows | nothing extra; agy talks to Google itself. Without agy it falls back to the Antigravity login in Credential Manager. |
 
 ## Build by hand
 
