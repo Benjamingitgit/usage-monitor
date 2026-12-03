@@ -20,10 +20,10 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyTitle("PulseBar")]
+[assembly: System.Reflection.AssemblyTitle("AI & Battery Usage Monitor")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
-namespace PulseBar
+namespace UsageMonitor
 {
     // ------------------------------------------------------------------ program
     static class Program
@@ -33,13 +33,14 @@ namespace PulseBar
         public static ClaudeMon Claude;
         public static float Scale = 1f;
         public static string SnapshotDir;
+        public const string AppName = "AI & Battery Usage Monitor";
 
         [STAThread]
         static void Main(string[] args)
         {
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
-            var mtx = new Mutex(true, SnapshotDir != null ? "PulseBar_Snap" : "PulseBar_SingleInstance_v1", out created);
+            var mtx = new Mutex(true, SnapshotDir != null ? "AIBatteryUsageMonitor_Snap" : "AIBatteryUsageMonitor_SingleInstance", out created);
             if (!created) return;
             try { Native.SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
@@ -60,81 +61,138 @@ namespace PulseBar
     // ------------------------------------------------------------------ settings
     class Settings
     {
+        // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
-            new[]{"net","Network down / up"}, new[]{"power","Battery power (W)"}, new[]{"battery","Battery % and time left"},
-            new[]{"claude","Claude usage (plan limits, or Claude Code tokens)"}, new[]{"codex","ChatGPT / Codex limits"}, new[]{"gemini","Gemini (Antigravity) limits"} };
+            new[]{"net","Network  ↓ / ↑"}, new[]{"power","Battery power (W)"}, new[]{"battery","Battery level & time left"},
+            new[]{"claude","Claude"}, new[]{"codex","ChatGPT / Codex"}, new[]{"gemini","Gemini (Antigravity)"} };
 
-        public List<string> Bar = new List<string> { "cpu", "ram", "gpu", "net", "power", "battery", "claude", "codex", "gemini" };
+        // strip designs (id, name, one-line description)
+        public static readonly string[][] Designs = {
+            new[]{"segments","Segments","Blocky meters, like a battery indicator"},
+            new[]{"pills","Pills","Smooth, thin progress bars"},
+            new[]{"rings","Rings","Small circular gauges"},
+            new[]{"dots","Dots","Five-dot meters"},
+            new[]{"cards","Cards","Each group on its own soft tile"},
+            new[]{"minimal","Minimal","Numbers only, nothing else"} };
+
+        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
         public bool Pill = false;
-        public bool ClaudePlan = false;
-        public bool CodexPlan = false;
-        public bool GeminiPlan = false;
-        public bool ClaudeLocal = true;
+        public bool ClaudePlan = false, CodexPlan = false, GeminiPlan = false, ClaudeLocal = true;
         public bool Group = true;
         public bool HideFullscreen = true;
+        // look
+        public string Design = "segments";      // see Designs
+        public string ColorMode = "brand";      // brand | mono | heat
+        public string TextSize = "normal";      // small | normal | large
+        public bool SysGauges = false;          // gauges on CPU / RAM / GPU / disk / battery too
+        // how AI usage reads
+        public string UsageDir = "used";        // used | left
+        public string ResetFmt = "countdown";   // countdown | clock | off
+        public string Windows = "both";         // both | 5h | 7d
+        public int Segs = 10;
 
-        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PulseBar"); } }
+        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AIBatteryUsageMonitor"); } }
+        static string OldDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PulseBar"); } }
         static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
+
+        static bool IsId(string id) { return Catalog.Any(c => c[0] == id); }
+
+        public List<string> FullOrder()
+        {
+            var l = new List<string>();
+            foreach (var id in Order.Concat(Bar)) if (IsId(id) && !l.Contains(id)) l.Add(id);
+            foreach (var c in Catalog) if (!l.Contains(c[0])) l.Add(c[0]);
+            return l;
+        }
+        public List<string> Enabled() { return FullOrder().Where(id => Bar.Contains(id)).ToList(); }
+
+        public string[] ToLines()
+        {
+            return new[] {
+                "bar=" + string.Join(",", Bar), "order=" + string.Join(",", FullOrder()),
+                "interval=" + Interval, "offsetx=" + OffsetX, "pill=" + B(Pill),
+                "claudeplan=" + B(ClaudePlan), "codexplan=" + B(CodexPlan), "geminiplan=" + B(GeminiPlan), "claudelocal=" + B(ClaudeLocal),
+                "group=" + B(Group), "hidefullscreen=" + B(HideFullscreen),
+                "design=" + Design, "colormode=" + ColorMode, "textsize=" + TextSize, "sysgauges=" + B(SysGauges),
+                "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs };
+        }
+        static string B(bool b) { return b ? "1" : "0"; }
+
+        public static Settings FromLines(IEnumerable<string> lines)
+        {
+            var s = new Settings();
+            foreach (var line in lines)
+            {
+                int i = line.IndexOf('='); if (i < 1) continue;
+                string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
+                bool b = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+                Func<List<string>> list = () => v.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToList();
+                switch (k)
+                {
+                    case "bar": s.Bar = list(); break;
+                    case "order": s.Order = list(); break;
+                    case "interval": int.TryParse(v, out s.Interval); break;
+                    case "offsetx": int.TryParse(v, out s.OffsetX); break;
+                    case "pill": s.Pill = b; break;
+                    case "claudeplan": s.ClaudePlan = b; break;
+                    case "codexplan": s.CodexPlan = b; break;
+                    case "geminiplan": s.GeminiPlan = b; break;
+                    case "claudelocal": s.ClaudeLocal = b; break;
+                    case "group": s.Group = b; break;
+                    case "hidefullscreen": s.HideFullscreen = b; break;
+                    case "design": if (Designs.Any(d => d[0] == v)) s.Design = v; break;
+                    case "colormode": if (v == "brand" || v == "mono" || v == "heat") s.ColorMode = v; break;
+                    case "textsize": if (v == "small" || v == "normal" || v == "large") s.TextSize = v; break;
+                    case "sysgauges": s.SysGauges = b; break;
+                    case "usagedir": if (v == "used" || v == "left") s.UsageDir = v; break;
+                    case "resetfmt": if (v == "countdown" || v == "clock" || v == "off") s.ResetFmt = v; break;
+                    case "windows": if (v == "both" || v == "5h" || v == "7d") s.Windows = v; break;
+                    case "segs": int.TryParse(v, out s.Segs); break;
+                }
+            }
+            if (s.Interval < 250) s.Interval = 1000;
+            if (s.Segs < 3 || s.Segs > 20) s.Segs = 10;
+            return s;
+        }
+
+        public Settings Clone() { return FromLines(ToLines()); }
 
         public static Settings Load()
         {
-            var s = new Settings();
             try
             {
-                if (!File.Exists(FilePath)) return s;
-                foreach (var line in File.ReadAllLines(FilePath))
-                {
-                    int i = line.IndexOf('='); if (i < 1) continue;
-                    string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
-                    bool b = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
-                    switch (k)
-                    {
-                        case "bar": s.Bar = v.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToList(); break;
-                        case "interval": int.TryParse(v, out s.Interval); break;
-                        case "offsetx": int.TryParse(v, out s.OffsetX); break;
-                        case "pill": s.Pill = b; break;
-                        case "claudeplan": s.ClaudePlan = b; break;
-                        case "codexplan": s.CodexPlan = b; break;
-                        case "geminiplan": s.GeminiPlan = b; break;
-                        case "claudelocal": s.ClaudeLocal = b; break;
-                        case "group": s.Group = b; break;
-                        case "hidefullscreen": s.HideFullscreen = b; break;
-                    }
-                }
+                // carry settings over from the old "PulseBar" name
+                string old = Path.Combine(OldDir, "settings.ini");
+                if (!File.Exists(FilePath) && File.Exists(old)) { Directory.CreateDirectory(Dir); File.Copy(old, FilePath); }
+                if (File.Exists(FilePath)) return FromLines(File.ReadAllLines(FilePath));
             }
-            catch { }
-            if (s.Interval < 250) s.Interval = 1000;
-            return s;
+            catch (Exception ex) { Sampler.Log("settings load: " + ex); }
+            return new Settings();
         }
 
         public void Save()
         {
-            try
-            {
-                Directory.CreateDirectory(Dir);
-                File.WriteAllLines(FilePath, new[] {
-                    "bar=" + string.Join(",", Bar), "interval=" + Interval, "offsetx=" + OffsetX, "pill=" + (Pill ? 1 : 0),
-                    "claudeplan=" + (ClaudePlan ? 1 : 0), "codexplan=" + (CodexPlan ? 1 : 0), "geminiplan=" + (GeminiPlan ? 1 : 0), "claudelocal=" + (ClaudeLocal ? 1 : 0), "group=" + (Group ? 1 : 0),
-                    "hidefullscreen=" + (HideFullscreen ? 1 : 0) });
-            }
-            catch { }
+            try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, ToLines()); } catch { }
         }
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunName = "AIBatteryUsageMonitor";
         public static bool StartWithWindows
         {
-            get { try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("PulseBar") != null; } catch { return false; } }
+            get { try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null; } catch { return false; } }
             set
             {
                 try
                 {
                     using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                     {
-                        if (value) k.SetValue("PulseBar", "\"" + Application.ExecutablePath + "\"");
-                        else k.DeleteValue("PulseBar", false);
+                        k.DeleteValue("PulseBar", false);
+                        if (value) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                        else k.DeleteValue(RunName, false);
                     }
                 }
                 catch { }
@@ -652,7 +710,7 @@ namespace PulseBar
             var req = (HttpWebRequest)WebRequest.Create("https://api.anthropic.com/api/oauth/usage");
             req.Headers["Authorization"] = "Bearer " + tok;
             req.Headers["anthropic-beta"] = "oauth-2025-04-20";
-            req.UserAgent = "PulseBar/1.0"; req.Accept = "application/json"; req.Timeout = 15000;
+            req.UserAgent = "AIBatteryUsageMonitor/1.0"; req.Accept = "application/json"; req.Timeout = 15000;
             string body;
             try
             {
@@ -1164,9 +1222,11 @@ namespace PulseBar
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Color.Transparent);
-                    FillRound(g, new RectangleF(1, 1, n - 2, n - 2), 7, T.C(0x1f6feb));
-                    using (var p = new Pen(Color.White, 3f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
-                        g.DrawLines(p, new[] { new PointF(5, 17), new PointF(11, 17), new PointF(14, 8), new PointF(19, 25), new PointF(22, 15), new PointF(27, 15) });
+                    FillRound(g, new RectangleF(0.5f, 0.5f, n - 1, n - 1), 8, T.C(0x202024));
+                    using (var p = new Pen(Color.FromArgb(236, 236, 240), 2f)) using (var path = Round(new RectangleF(5, 10, 19, 12), 3)) g.DrawPath(p, path);
+                    FillRound(g, new RectangleF(25, 13.5f, 2.5f, 5), 1, Color.FromArgb(236, 236, 240));
+                    var seg = new[] { T.C(0xee9873), T.C(0xee9873), Color.FromArgb(70, 255, 255, 255) };
+                    for (int i = 0; i < 3; i++) FillRound(g, new RectangleF(8 + i * 5, 13, 3.6f, 6), 1, seg[i]);
                 }
                 IntPtr h = bmp.GetHicon();
                 var ic = (Icon)Icon.FromHandle(h).Clone();
@@ -1175,7 +1235,6 @@ namespace PulseBar
             }
         }
     }
-
     // ------------------------------------------------------------------ taskbar strip
     static class TaskbarProbe
     {
@@ -1208,7 +1267,7 @@ namespace PulseBar
         readonly System.Windows.Forms.Timer timer;
         readonly NotifyIcon tray;
         DetailForm detail;
-        readonly Font fText, fGlyph;
+        Font fText, fGlyph;
         readonly StringFormat sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap };
         readonly ContextMenuStrip menu;
         bool hover, down, moved; Point downPt; int downLeft;
@@ -1218,7 +1277,7 @@ namespace PulseBar
         public BarForm()
         {
             FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
-            Text = "PulseBar"; TopMost = true;
+            Text = Program.AppName; TopMost = true;
             fText = Pick(9f, "Segoe UI Variable Text", "Segoe UI");
             fGlyph = new Font("Segoe UI Symbol", 10f);
             menu = new ContextMenuStrip();
@@ -1227,8 +1286,8 @@ namespace PulseBar
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
             menu.Items.Add("Put back next to the tray", null, (s, e) => { Program.Cfg.OffsetX = -1; Program.Cfg.Save(); Tick(); });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit PulseBar", null, (s, e) => { tray.Visible = false; Application.Exit(); });
-            tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = "PulseBar", Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
+            menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
+            tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = Program.AppName, Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ToggleDetail(null); };
             timer = new System.Windows.Forms.Timer { Interval = Program.Cfg.Interval };
             timer.Tick += (s, e) => Tick();
@@ -1277,6 +1336,18 @@ namespace PulseBar
                 d.SelectTab(tab); d.RefreshData(); Application.DoEvents();
                 using (var bmp = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(bmp, new Rectangle(0, 0, d.Width, d.Height)); bmp.Save(Path.Combine(Program.SnapshotDir, "panel" + tab + ".png")); }
             }
+            foreach (var dz in Settings.Designs)
+            {
+                var s2 = Program.Cfg.Clone(); s2.Design = dz[0];
+                using (var bmp = RenderPreview(s2, false)) bmp.Save(Path.Combine(Program.SnapshotDir, "design_" + dz[0] + ".png"));
+            }
+            var sfm = new SettingsForm(this); sfm.StartPosition = FormStartPosition.Manual; sfm.Location = new Point(-6000, 0); sfm.Show();
+            foreach (var pg in new[] { "design", "layout", "usage", "accounts", "general" })
+            {
+                sfm.ShowPage(pg); Application.DoEvents();
+                using (var bmp = new Bitmap(sfm.Width, sfm.Height)) { sfm.DrawToBitmap(bmp, new Rectangle(0, 0, sfm.Width, sfm.Height)); bmp.Save(Path.Combine(Program.SnapshotDir, "settings_" + pg + ".png")); }
+            }
+            sfm.Close();
             File.WriteAllText(Path.Combine(Program.SnapshotDir, "pos.txt"), Bounds.ToString() + " iconsRight=" + TaskbarProbe.IconsRight);
             Application.Exit();
         }
@@ -1288,209 +1359,344 @@ namespace PulseBar
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
 
-        // ---------------- minimal look (after CodeZeno's usage monitor): divider · label · segmented bar · value
+        // ---------------- strip rendering: modular designs
+        // A strip is a row of groups. A group is an optional glyph plus one or two rows.
+        // A row is: label · gauge (per design) · value. Designs only change the gauge and how groups are separated.
         Color Lbl { get { return T.BarDark ? Color.FromArgb(150, 152, 158) : Color.FromArgb(105, 107, 114); } }
-        Color Val { get { return T.BarDark ? Color.FromArgb(218, 220, 225) : Color.FromArgb(35, 36, 40); } }
-        Color SegOff { get { return T.BarDark ? Color.FromArgb(62, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0); } }
+        Color Val { get { return T.BarDark ? Color.FromArgb(222, 224, 229) : Color.FromArgb(32, 33, 37); } }
+        Color Track { get { return T.BarDark ? Color.FromArgb(58, 255, 255, 255) : Color.FromArgb(38, 0, 0, 0); } }
         float M(Graphics g, string s, Font f) { return g.MeasureString(s, f, 4000, sf).Width; }
         float H(Graphics g, Font f) { return f.GetHeight(g); }
         static int S(float v) { return Program.S(v); }
-        const int Segs = 10;
-        static bool tight;
-        static float SegW { get { return S(tight ? 4 : 6); } }
-        static float SegGap { get { return S(tight ? 1.5f : 2); } }
-        static float BarW { get { return Segs * SegW + (Segs - 1) * SegGap; } }
+        static Settings C { get { return Program.Cfg; } }
 
-        class Row { public string Label, Value, Tmpl; public double Frac = double.NaN; public Color Fill, ValColor; }
+        bool tight;          // shrunk to fit
+        string gauge, deco;  // from the design: gauge = segments|pills|rings|dots|none, deco = divider|cards|space
+
+        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
+        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh; public bool HasBattery, OnAC; }
+
+        void Fonts()
+        {
+            float sz = C.TextSize == "small" ? 8.25f : C.TextSize == "large" ? 10f : 9f;
+            if (fText != null && Math.Abs(fText.SizeInPoints - sz) < 0.01f) return;
+            fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
+            fGlyph = new Font("Segoe UI Symbol", sz + 1f);
+        }
 
         void Txt2(Graphics g, string s, Font f, Color c, float x, float y)
         {
             using (var b = new SolidBrush(c)) g.DrawString(s, f, b, x, y, sf);
         }
 
-        void SegBar(Graphics g, float x, float cy, double frac, Color fill)
+        // ---- gauges
+        int SegCount { get { return Math.Max(3, Math.Min(20, C.Segs)); } }
+        float GaugeW()
         {
-            float h = S(10), y = cy - h / 2, rad = S(2);
-            double filled = double.IsNaN(frac) ? 0 : Math.Max(0, Math.Min(1, frac)) * Segs;
-            for (int i = 0; i < Segs; i++)
+            switch (gauge)
             {
-                var r = new RectangleF(x + i * (SegW + SegGap), y, SegW, h);
-                Draw.FillRound(g, r, rad, SegOff);
-                double part = Math.Max(0, Math.Min(1, filled - i));
-                if (part <= 0) continue;
-                if (part >= 0.999) { Draw.FillRound(g, r, rad, fill); continue; }
-                // partial segment: a sliver from the left, like the original
-                var st = g.Save();
-                g.SetClip(new RectangleF(r.X, r.Y, Math.Max(S(1.5f), (float)(r.Width * part)), r.Height));
-                Draw.FillRound(g, r, rad, fill);
-                g.Restore(st);
+                case "segments": { int n = SegCount; float sw = S(tight ? 3.5f : 5), sg = S(1.5f); return n * sw + (n - 1) * sg; }
+                case "pills": return S(tight ? 34 : 48);
+                case "dots": return 5 * S(6) + 4 * S(3);
+                case "rings": return S(13);
+            }
+            return 0;
+        }
+
+        Color FillFor(Row r)
+        {
+            if (C.ColorMode == "mono") return Val;
+            if (C.ColorMode == "heat")
+            {
+                double u = double.IsNaN(r.Used) ? r.Frac : r.Used;
+                return u >= 0.85 ? T.Red : u >= 0.6 ? T.Amber : T.Green;
+            }
+            return r.Accent == Color.Empty ? Val : r.Accent;
+        }
+
+        void DrawGauge(Graphics g, float x, float cy, Row r)
+        {
+            Color fill = FillFor(r);
+            double f = double.IsNaN(r.Frac) ? 0 : Math.Max(0, Math.Min(1, r.Frac));
+            switch (gauge)
+            {
+                case "segments":
+                    {
+                        int n = SegCount; float sw = S(tight ? 3.5f : 5), sg = S(1.5f), h = S(9), y = cy - h / 2, rad = S(1.75f);
+                        double filled = f * n;
+                        for (int i = 0; i < n; i++)
+                        {
+                            var rc = new RectangleF(x + i * (sw + sg), y, sw, h);
+                            Draw.FillRound(g, rc, rad, Track);
+                            double part = Math.Max(0, Math.Min(1, filled - i));
+                            if (part <= 0) continue;
+                            if (part >= 0.999) { Draw.FillRound(g, rc, rad, fill); continue; }
+                            var st = g.Save();
+                            g.SetClip(new RectangleF(rc.X, rc.Y, Math.Max(S(1.5f), (float)(rc.Width * part)), rc.Height));
+                            Draw.FillRound(g, rc, rad, fill);
+                            g.Restore(st);
+                        }
+                        break;
+                    }
+                case "pills":
+                    {
+                        float w = GaugeW(), h = S(5);
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, Track);
+                        if (f > 0) Draw.FillRound(g, new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h), h / 2, fill);
+                        break;
+                    }
+                case "dots":
+                    {
+                        float d = S(6), gp = S(3); double filled = f * 5;
+                        for (int i = 0; i < 5; i++)
+                        {
+                            var rc = new RectangleF(x + i * (d + gp), cy - d / 2, d, d);
+                            double part = Math.Max(0, Math.Min(1, filled - i));
+                            using (var b = new SolidBrush(part >= 0.5 ? fill : part > 0.08 ? T.Alpha(fill, 120) : Track)) g.FillEllipse(b, rc);
+                        }
+                        break;
+                    }
+                case "rings":
+                    {
+                        float d = S(13), th = S(2.4f);
+                        var rc = new RectangleF(x + th / 2, cy - d / 2 + th / 2, d - th, d - th);
+                        using (var p = new Pen(Track, th)) g.DrawEllipse(p, rc);
+                        if (f > 0.005)
+                            using (var p = new Pen(fill, th) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawArc(p, rc, -90, (float)(f * 360));
+                        break;
+                    }
             }
         }
 
+        // ---- one group -> a measured, paintable chip
         Chip Make(Graphics g, Group grp)
         {
+            bool card = deco == "cards";
+            float pad = card ? S(tight ? 7 : 10) : 0;
             float glyphW = grp.Glyph != null ? M(g, grp.Glyph, fGlyph) + S(6) : 0;
-            float labW = grp.Rows.Max(r => M(g, r.Label, fText));
-            bool bars = grp.Rows.Any(r => r.Fill != Color.Empty);
+            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : M(g, r.Label, r.LabelIsGlyph ? fGlyph : fText));
+            float labGap = labW > 0 ? S(6) : 0;
+            bool gauges = gauge != "none" && grp.Rows.Any(r => r.Gauge);
+            float gw = gauges ? GaugeW() + S(6) : 0;
             float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fText), r.Tmpl == null ? 0 : M(g, r.Tmpl, fText)));
-            float w = glyphW + labW + S(7) + (bars ? BarW + S(7) : 0) + valW;
+            float w = pad * 2 + glyphW + labW + labGap + gw + valW;
             return new Chip
             {
                 W = w,
                 Paint = (gg, rc) =>
                 {
-                    float lh = S(17);
+                    if (card)
+                    {
+                        var cr = new RectangleF(rc.X, rc.Y + S(6), rc.Width, rc.Height - S(12));
+                        Draw.FillRound(gg, cr, S(6), T.BarDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(160, 255, 255, 255));
+                        using (var path = Draw.Round(cr, S(6))) using (var pen = new Pen(T.BarDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(24, 0, 0, 0))) gg.DrawPath(pen, path);
+                    }
+                    float th = H(gg, fText), lh = Math.Max(S(15), th * 0.98f);
                     float top = rc.Y + (rc.Height - lh * grp.Rows.Count) / 2f;
-                    float x = rc.X;
+                    float x = rc.X + pad;
                     if (grp.Glyph != null)
                     {
-                        float gh = H(gg, fGlyph);
-                        Txt2(gg, grp.Glyph, fGlyph, grp.GlyphColor, x, rc.Y + (rc.Height - gh) / 2f);
+                        Txt2(gg, grp.Glyph, fGlyph, grp.GlyphColor, x, rc.Y + (rc.Height - H(gg, fGlyph)) / 2f);
                         x += glyphW;
                     }
-                    float th = H(gg, fText);
                     for (int i = 0; i < grp.Rows.Count; i++)
                     {
                         var r = grp.Rows[i];
                         float cy = top + lh * i + lh / 2f;
-                        float ty = cy - th / 2f;
-                        Txt2(gg, r.Label, fText, Lbl, x, ty);
-                        float vx = x + labW + S(7);
-                        if (bars)
-                        {
-                            if (r.Fill != Color.Empty) SegBar(gg, vx, cy, r.Frac, r.Fill);
-                            vx += BarW + S(7);
-                        }
-                        Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, ty);
+                        var lf = r.LabelIsGlyph ? fGlyph : fText;
+                        if (r.Label.Length > 0) Txt2(gg, r.Label, lf, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, lf) / 2f);
+                        float vx = x + labW + labGap;
+                        if (gauges) { if (r.Gauge) DrawGauge(gg, vx, cy, r); vx += gw; }
+                        Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, cy - th / 2f);
                     }
                 }
             };
         }
 
-        static string Until(DateTime? t)
+        // ---- data
+        Snap Take(bool demo)
         {
-            if (!t.HasValue) return "";
+            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, HasBattery = true };
+            var s = Program.Sys;
+            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, HasBattery = s.HasBattery, OnAC = s.OnAC };
+        }
+
+        static Limit Lim(string prov, string key, bool demo)
+        {
+            if (demo)
+            {
+                double p = key == "five_hour" ? (prov == "claude" ? 42 : prov == "codex" ? 18 : 7) : (prov == "claude" ? 23 : prov == "codex" ? 9 : 31);
+                return new Limit { Key = key, Pct = p, Resets = DateTime.Now.AddHours(key == "five_hour" ? 2.4 : 76) };
+            }
+            var c = Program.Claude;
+            return prov == "claude" ? c.Get(key) : prov == "codex" ? c.GetCodex(key) : c.GetGemini(key);
+        }
+
+        static string Until(DateTime? t, string fmt)
+        {
+            if (!t.HasValue || fmt == "off") return "";
             var d = t.Value - DateTime.Now;
+            if (fmt == "clock") return d.TotalHours < 24 ? t.Value.ToString("HH:mm") : t.Value.ToString("ddd", CultureInfo.InvariantCulture);
             if (d.TotalMinutes < 1) return "now";
             if (d.TotalHours < 1) return (int)Math.Ceiling(d.TotalMinutes) + "m";
             if (d.TotalHours < 24) return (int)Math.Round(d.TotalHours) + "h";
             return (int)Math.Round(d.TotalDays) + "d";
         }
 
-        Row Usage(string label, Limit l, Color fill, bool compact)
+        Row Usage(string label, bool glyphLabel, Color labelColor, Limit l, Color ac)
         {
-            var r = new Row { Label = label, Fill = fill, Tmpl = compact ? "100%" : "100% · 23h" };
+            string reset = tight ? "off" : C.ResetFmt;
+            var r = new Row { Label = label, LabelIsGlyph = glyphLabel, LabelColor = labelColor, Accent = ac, Gauge = true,
+                              Tmpl = "100%" + (reset == "off" ? "" : reset == "clock" ? " · 88:88" : " · 23h") };
             if (l == null) { r.Value = "—"; return r; }
-            r.Frac = l.Pct / 100.0;
-            string until = compact ? "" : Until(l.Resets);
-            r.Value = F.Pct(l.Pct) + (until.Length > 0 ? " · " + until : "");
-            if (l.Pct >= 90) r.ValColor = T.Red; else if (l.Pct >= 75) r.ValColor = T.Amber;
+            double used = Math.Max(0, Math.Min(100, l.Pct));
+            double shown = C.UsageDir == "left" ? 100 - used : used;
+            r.Frac = shown / 100; r.Used = used / 100;
+            string u = Until(l.Resets, reset);
+            r.Value = F.Pct(shown) + (u.Length > 0 ? " · " + u : "");
+            if (used >= 90) r.ValColor = T.Red; else if (used >= 75) r.ValColor = T.Amber;
             return r;
         }
 
-        Group Plan(string glyph, Color ac, Limit l5, Limit l7, bool compact)
-        {
-            var g = new Group { Glyph = glyph, GlyphColor = ac };
-            g.Rows.Add(Usage("5h", l5, ac, compact));
-            g.Rows.Add(Usage("7d", l7, ac, compact));
-            return g;
-        }
+        static readonly Dictionary<string, string> Glyphs = new Dictionary<string, string> { { "claude", "✳" }, { "codex", "⬡" }, { "gemini", "✦" } };
 
-        List<Chip> Build(Graphics g, bool compact)
+        List<Chip> Build(Graphics g, bool compact, bool demo = false)
         {
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            tight = compact;
+            tight = compact; Fonts();
+            string d = C.Design;
+            gauge = d == "minimal" ? "none" : d == "cards" ? "pills" : d;
+            deco = d == "cards" ? "cards" : (d == "segments" || d == "pills" || d == "dots") ? "divider" : "space";
+            bool dk = T.BarDark, mono = C.ColorMode == "mono";
+            var s = Take(demo);
+
             var groups = new List<Group>();
-            var on = Program.Cfg.Bar; var s = Program.Sys;
-            lock (s.Lock)
+            Row pending = null;
+            Action<Row> single = r => { if (pending == null) { pending = r; return; } var gr = new Group(); gr.Rows.Add(pending); gr.Rows.Add(r); groups.Add(gr); pending = null; };
+            Action<Group> multi = gr => { if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); pending = null; } groups.Add(gr); };
+
+            foreach (var id in C.Enabled())
             {
-                // CPU / RAM / GPU / disk: quiet text, two per column
-                var sys = new List<Row>();
-                foreach (var id in new[] { "cpu", "ram", "gpu", "disk" })
+                switch (id)
                 {
-                    if (!on.Contains(id)) continue;
-                    double v = id == "cpu" ? s.Cpu : id == "ram" ? s.Ram : id == "gpu" ? s.Gpu : s.Disk;
-                    double hot = id == "ram" ? 92 : 85, warn = id == "ram" ? 80 : 60;
-                    sys.Add(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%", ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
-                }
-                for (int i = 0; i < sys.Count; i += 2) { var grp = new Group(); grp.Rows.AddRange(sys.Skip(i).Take(2)); groups.Add(grp); }
-
-                if (on.Contains("net"))
-                {
-                    var grp = new Group();
-                    grp.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s" });
-                    grp.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s" });
-                    groups.Add(grp);
-                }
-
-                if (s.HasBattery && (on.Contains("power") || on.Contains("battery")))
-                {
-                    var grp = new Group();
-                    if (on.Contains("power"))
-                    {
-                        bool chg = s.RateW > 0.05;
-                        string val = double.IsNaN(s.RateW) ? "—" : (chg ? "+" : s.RateW < -0.005 ? "−" : "") + Math.Abs(s.RateW).ToString("F1", CultureInfo.InvariantCulture) + " W";
-                        grp.Rows.Add(new Row { Label = "PWR", Value = val, Tmpl = "−88.8 W", ValColor = chg ? T.Green : (-s.RateW >= 18 ? T.Amber : Color.Empty) });
-                    }
-                    if (on.Contains("battery"))
-                    {
-                        string left = "";
-                        if (s.RateW < -0.05 && s.RemainWh > 0) { var t = TimeSpan.FromHours(s.RemainWh / -s.RateW); left = string.Format(" · {0}h{1:D2}", (int)t.TotalHours, t.Minutes); }
-                        else if (s.OnAC) left = s.RateW > 0.05 ? " · ⚡" : " · AC";
-                        grp.Rows.Add(new Row { Label = "BAT", Value = F.Pct(s.Level) + (compact ? "" : left), Tmpl = compact ? "100%" : "100% · 88h88", ValColor = s.Level < 15 ? T.Red : s.Level < 30 ? T.Amber : Color.Empty });
-                    }
-                    groups.Add(grp);
+                    case "cpu": case "ram": case "gpu": case "disk":
+                        {
+                            double v = id == "cpu" ? s.Cpu : id == "ram" ? s.Ram : id == "gpu" ? s.Gpu : s.Disk;
+                            double hot = id == "ram" ? 92 : 85, warn = id == "ram" ? 80 : 60;
+                            single(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%",
+                                             Gauge = C.SysGauges, Frac = v / 100, Accent = T.M(id, dk),
+                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
+                            break;
+                        }
+                    case "net":
+                        {
+                            var gr = new Group();
+                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk) });
+                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk) });
+                            multi(gr);
+                            break;
+                        }
+                    case "power":
+                        {
+                            if (!s.HasBattery) break;
+                            bool chg = s.RateW > 0.05;
+                            string val = double.IsNaN(s.RateW) ? "—" : (chg ? "+" : s.RateW < -0.005 ? "−" : "") + Math.Abs(s.RateW).ToString("F1", CultureInfo.InvariantCulture) + " W";
+                            single(new Row { Label = "PWR", Value = val, Tmpl = "−88.8 W", ValColor = chg ? T.Green : (-s.RateW >= 18 ? T.Amber : Color.Empty) });
+                            break;
+                        }
+                    case "battery":
+                        {
+                            if (!s.HasBattery) break;
+                            string left = "";
+                            if (!tight)
+                            {
+                                if (s.RateW < -0.05 && s.RemainWh > 0) { var t = TimeSpan.FromHours(s.RemainWh / -s.RateW); left = string.Format(" · {0}h{1:D2}", (int)t.TotalHours, t.Minutes); }
+                                else if (s.OnAC) left = s.RateW > 0.05 ? " · ⚡" : " · AC";
+                            }
+                            single(new Row { Label = "BAT", Value = F.Pct(s.Level) + left, Tmpl = tight ? "100%" : "100% · 88h88",
+                                             Gauge = C.SysGauges, Frac = s.Level / 100, Used = 1 - s.Level / 100, Accent = s.Level < 15 ? T.Red : s.Level < 30 ? T.Amber : T.M("battery", dk),
+                                             ValColor = s.Level < 15 ? T.Red : s.Level < 30 ? T.Amber : Color.Empty });
+                            break;
+                        }
+                    case "claude": case "codex": case "gemini":
+                        {
+                            bool on = id == "claude" ? C.ClaudePlan : id == "codex" ? C.CodexPlan : C.GeminiPlan;
+                            Color ac = T.M(id, dk), gc = mono ? Lbl : ac;
+                            string glyph = Glyphs[id];
+                            if (!on)
+                            {
+                                if (id != "claude" || !C.ClaudeLocal) break;
+                                long tot; var cm = Program.Claude; lock (cm.Lock) tot = cm.TIn + cm.TOut + cm.TCw + cm.TCr;
+                                single(new Row { Label = glyph, LabelIsGlyph = true, LabelColor = gc, Value = F.Tok(demo ? 3.4e6 : tot) + " tok", Tmpl = "88.8M tok" });
+                                break;
+                            }
+                            if (C.Windows == "both")
+                            {
+                                var gr = new Group { Glyph = glyph, GlyphColor = gc };
+                                gr.Rows.Add(Usage("5h", false, Color.Empty, Lim(id, "five_hour", demo), ac));
+                                gr.Rows.Add(Usage("7d", false, Color.Empty, Lim(id, "seven_day", demo), ac));
+                                multi(gr);
+                            }
+                            else
+                                single(Usage(glyph, true, gc, Lim(id, C.Windows == "5h" ? "five_hour" : "seven_day", demo), ac));
+                            break;
+                        }
                 }
             }
-
-            var c = Program.Claude; bool dk = T.BarDark;
-            if (on.Contains("claude"))
-            {
-                if (Program.Cfg.ClaudePlan) groups.Add(Plan("✳", T.M("claude", dk), c.Get("five_hour"), c.Get("seven_day"), compact));
-                else if (Program.Cfg.ClaudeLocal)
-                {
-                    long tot; lock (c.Lock) tot = c.TIn + c.TOut + c.TCw + c.TCr;
-                    var grp = new Group { Glyph = "✳", GlyphColor = T.M("claude", dk) };
-                    grp.Rows.Add(new Row { Label = "CC", Value = F.Tok(tot) + " tok", Tmpl = "88.8M tok" });
-                    groups.Add(grp);
-                }
-            }
-            if (on.Contains("codex") && Program.Cfg.CodexPlan) groups.Add(Plan("⬡", T.M("codex", dk), c.GetCodex("five_hour"), c.GetCodex("seven_day"), compact));
-            if (on.Contains("gemini") && Program.Cfg.GeminiPlan) groups.Add(Plan("✦", T.M("gemini", dk), c.GetGemini("five_hour"), c.GetGemini("seven_day"), compact));
+            if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); }
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 
-        static float Gap { get { return S(tight ? 16 : 22); } }
-        static float Lead { get { return S(14); } }
-        static float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(8); }
+        float Gap { get { return deco == "divider" ? S(tight ? 14 : 20) : deco == "cards" ? S(5) : S(tight ? 12 : 18); } }
+        float Lead { get { return deco == "divider" ? S(12) : S(4); } }
+        float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(6); }
 
         Bitmap RenderBitmap(List<Chip> chips, int w, int h, bool snapshot)
         {
-            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            var bmp = new Bitmap(Math.Max(1, w), h, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit; g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                if (snapshot) g.Clear(T.BarDark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(236, 238, 243));
-                else if (Program.Cfg.Pill) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(200, 22, 22, 24) : Color.FromArgb(200, 248, 248, 250));
-                else g.Clear(Color.FromArgb(1, 0, 0, 0)); // nearly invisible but still clickable
-                if (hover) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
-                if (chips.Count == 0) { Txt2(g, "PulseBar", fText, Lbl, S(10), (h - H(g, fText)) / 2); return bmp; }
-                Color div = T.BarDark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(55, 0, 0, 0);
+                if (snapshot) g.Clear(T.BarDark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(238, 240, 245));
+                if (C.Pill) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(205, 20, 20, 22) : Color.FromArgb(205, 250, 250, 252));
+                else if (!snapshot) g.Clear(Color.FromArgb(1, 0, 0, 0)); // nearly invisible but still clickable
+                if (hover && !snapshot) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
+                if (chips.Count == 0) { Fonts(); Txt2(g, "Usage Monitor", fText, Lbl, S(10), (h - H(g, fText)) / 2); return bmp; }
+                Color div = T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
                 float x = Lead;
-                using (var pen = new Pen(div, Math.Max(1f, S(1.2f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (var pen = new Pen(div, Math.Max(1f, S(1.1f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
-                    g.DrawLine(pen, S(4), h * 0.28f, S(4), h * 0.72f);
+                    if (deco == "divider") g.DrawLine(pen, S(4), h * 0.3f, S(4), h * 0.7f);
                     for (int i = 0; i < chips.Count; i++)
                     {
                         chips[i].Paint(g, new RectangleF(x, 0, chips[i].W, h));
                         x += chips[i].W;
-                        if (i < chips.Count - 1) { float dx = x + Gap / 2; g.DrawLine(pen, dx, h * 0.3f, dx, h * 0.7f); x += Gap; }
+                        if (i < chips.Count - 1)
+                        {
+                            if (deco == "divider") { float dx = x + Gap / 2; g.DrawLine(pen, dx, h * 0.3f, dx, h * 0.7f); }
+                            x += Gap;
+                        }
                     }
                 }
             }
             return bmp;
+        }
+
+        // Settings window: render the strip for any settings, with live or sample data.
+        public Bitmap RenderPreview(Settings s, bool demo)
+        {
+            var old = Program.Cfg; Program.Cfg = s;
+            try
+            {
+                List<Chip> chips;
+                using (var mb = new Bitmap(1, 1)) using (var mg = Graphics.FromImage(mb)) chips = Build(mg, false, demo);
+                return RenderBitmap(chips, (int)Math.Ceiling(Total(chips)), S(48), true);
+            }
+            finally { Program.Cfg = old; fText = null; }
         }
 
         void Render()
@@ -1511,7 +1717,7 @@ namespace PulseBar
                     float avail = float.MaxValue;
                     if (!dragging)
                     {
-                        if (Program.Cfg.OffsetX >= 0) avail = trayLeft - (tb.Left + Program.Cfg.OffsetX) - S(4);
+                        if (C.OffsetX >= 0) avail = trayLeft - (tb.Left + C.OffsetX) - S(4);
                         else if (icons > 0 && trayLeft > icons) avail = trayLeft - icons - S(8);
                     }
                     if (Total(chips) > avail)
@@ -1521,7 +1727,7 @@ namespace PulseBar
                     }
                     int w = (int)Math.Ceiling(Total(chips));
                     if (dragging) x = Left;
-                    else if (Program.Cfg.OffsetX >= 0) x = tb.Left + Program.Cfg.OffsetX;
+                    else if (C.OffsetX >= 0) x = tb.Left + C.OffsetX;
                     else x = trayLeft - w - S(6);
                     x = Math.Max(tb.Left, Math.Min(tb.Right - w, x));
                 }
@@ -1532,7 +1738,7 @@ namespace PulseBar
                 }
             }
 
-            bool hide = Program.Cfg.HideFullscreen && ForegroundIsFullscreen();
+            bool hide = C.HideFullscreen && ForegroundIsFullscreen();
             if (hide) { if (Visible) Visible = false; return; }
             if (!Visible) Visible = true;
 
@@ -1619,7 +1825,7 @@ namespace PulseBar
 
         public void OpenSettings()
         {
-            using (var f = new SettingsForm())
+            using (var f = new SettingsForm(this))
                 if (f.ShowDialog() == DialogResult.OK)
                 {
                     ApplySettings();
@@ -1635,16 +1841,20 @@ namespace PulseBar
     class HdrButton : Control
     {
         public bool Selected, Toggle;
+        public Color Back = Color.Empty, SelBack = Color.Empty, SelFore = Color.Empty;
         bool hov;
         public HdrButton(string text) { Text = text; Cursor = Cursors.Hand; SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true); }
         protected override void OnMouseEnter(EventArgs e) { hov = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hov = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
-            var g = e.Graphics; g.Clear(T.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (Selected || hov) Draw.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Program.S(5), Selected ? T.Card : T.Hover);
+            var g = e.Graphics; g.Clear(Back == Color.Empty ? T.Bg : Back); g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color sb = SelBack == Color.Empty ? T.Card : SelBack;
+            if (Selected || hov) Draw.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Program.S(5), Selected ? sb : T.Hover);
             if (Selected && !Toggle) using (var b = new SolidBrush(T.Accent)) g.FillRectangle(b, Width / 2 - Program.S(8), Height - Program.S(3), Program.S(16), Program.S(2));
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Selected ? T.Text : T.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Color fc = Selected ? (SelFore == Color.Empty ? T.Text : SelFore) : (hov ? T.Text : T.Dim);
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, fc, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            base.OnPaint(e);
         }
     }
 
@@ -1669,7 +1879,7 @@ namespace PulseBar
             Padding = new Padding(1);
 
             header = new Panel { Dock = DockStyle.Top, Height = Program.S(46), BackColor = T.Bg };
-            header.Paint += (s, e) => { Draw.Text(e.Graphics, "PulseBar", new Font("Segoe UI Semibold", 10.5f), T.Text, Program.S(14), Program.S(13)); };
+            header.Paint += (s, e) => { Draw.Text(e.Graphics, "Usage Monitor", new Font("Segoe UI Semibold", 10.5f), T.Text, Program.S(14), Program.S(13)); };
             header.MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); } };
             tabOverview = new HdrButton("Overview") { Selected = true };
             tabProcs = new HdrButton("Processes");
@@ -1677,7 +1887,7 @@ namespace PulseBar
             var btnSet = new HdrButton("⚙");
             btnPin = new HdrButton("📌") { Toggle = true };
             var btnClose = new HdrButton("✕");
-            int bx = Program.S(100), by = Program.S(9), bh = Program.S(28);
+            int bx = Program.S(132), by = Program.S(9), bh = Program.S(28);
             foreach (var b in new[] { tabOverview, tabProcs }) { b.Font = Font; b.SetBounds(bx, by, Program.S(b == tabOverview ? 76 : 80), bh); bx += b.Width + Program.S(2); header.Controls.Add(b); }
             int rx = Width - Program.S(10);
             foreach (var b in new[] { btnClose, btnPin, btnSet, btnReset })
@@ -1853,11 +2063,11 @@ namespace PulseBar
             var p = Sel(); if (p == null) return;
             pinned = true;
             var msg = p.Pids.Count > 1 ? "End all " + p.Pids.Count + " \"" + p.Name + "\" processes?" : "End \"" + p.Name + "\" (PID " + p.Pids[0] + ")?";
-            if (MessageBox.Show(this, msg + "\nUnsaved work in it will be lost.", "PulseBar", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
+            if (MessageBox.Show(this, msg + "\nUnsaved work in it will be lost.", Program.AppName, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
             {
                 int fail = 0;
                 foreach (var pid in p.Pids) { try { using (var pr = Process.GetProcessById(pid)) pr.Kill(); } catch { fail++; } }
-                if (fail > 0) MessageBox.Show(this, fail + " process(es) couldn't be ended (they may need admin rights).", "PulseBar");
+                if (fail > 0) MessageBox.Show(this, fail + " process(es) couldn't be ended (they may need admin rights).", Program.AppName);
             }
             pinned = btnPin.Selected;
         }
@@ -1866,7 +2076,7 @@ namespace PulseBar
         {
             var p = Sel(); if (p == null) return;
             try { using (var pr = Process.GetProcessById(p.Pids[0])) Process.Start("explorer.exe", "/select,\"" + pr.MainModule.FileName + "\""); }
-            catch { MessageBox.Show(this, "Windows won't reveal that process's file (it's protected or needs admin).", "PulseBar"); }
+            catch { MessageBox.Show(this, "Windows won't reveal that process's file (it's protected or needs admin).", Program.AppName); }
         }
     }
 
@@ -2081,81 +2291,354 @@ namespace PulseBar
         }
     }
 
-    // ------------------------------------------------------------------ settings dialog
+    // ------------------------------------------------------------------ settings window
+    class DesignTile : Control
+    {
+        public string Id, Title, Desc;
+        public Bitmap Img;
+        public bool Selected;
+        bool hov;
+        static readonly Font fTitle = new Font("Segoe UI Semibold", 9.5f), fDesc = new Font("Segoe UI", 8.25f), fTick = new Font("Segoe UI Symbol", 8f);
+        public DesignTile() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); Cursor = Cursors.Hand; }
+        protected override void OnMouseEnter(EventArgs e) { hov = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hov = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.Clear(T.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Func<float, int> S = Program.S;
+            var r = new RectangleF(1, 1, Width - 3, Height - 3);
+            Draw.FillRound(g, r, S(8), hov && !Selected ? T.Hover : T.Card);
+            using (var path = Draw.Round(r, S(8))) using (var pen = new Pen(Selected ? T.Accent : T.Line, Selected ? S(2) : 1)) g.DrawPath(pen, path);
+            var pr = new RectangleF(S(10), S(10), Width - S(21), S(46));
+            Draw.FillRound(g, pr, S(5), T.BarDark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(238, 240, 245));
+            if (Img != null)
+            {
+                float sc = Math.Min(1f, Math.Min((pr.Width - S(10)) / Img.Width, pr.Height / (float)Img.Height));
+                float iw = Img.Width * sc, ih = Img.Height * sc;
+                g.DrawImage(Img, pr.X + (pr.Width - iw) / 2, pr.Y + (pr.Height - ih) / 2, iw, ih);
+            }
+            TextRenderer.DrawText(g, Title, fTitle, new Point(S(12), S(63)), T.Text, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Desc, fDesc, new Point(S(12), S(83)), T.Dim, TextFormatFlags.NoPadding);
+            if (Selected)
+            {
+                var c = new RectangleF(Width - S(30), S(64), S(17), S(17));
+                using (var b = new SolidBrush(T.Accent)) g.FillEllipse(b, c);
+                TextRenderer.DrawText(g, "✓", fTick, Rectangle.Round(c), T.Dark ? Color.FromArgb(12, 12, 14) : Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+
     class SettingsForm : Form
     {
-        readonly Dictionary<string, CheckBox> items = new Dictionary<string, CheckBox>();
-        readonly ComboBox interval;
-        readonly CheckBox pill, startup, group, hideFs, cPlan, cLocal, xPlan, gPlan;
+        class ModItem { public string Id, Name; public override string ToString() { return Name; } }
 
-        public SettingsForm()
+        readonly BarForm bar;
+        readonly Settings w;   // working copy; applied on Save
+        readonly PictureBox preview;
+        readonly Panel content;
+        readonly Dictionary<string, FlowLayoutPanel> pages = new Dictionary<string, FlowLayoutPanel>();
+        readonly List<HdrButton> nav = new List<HdrButton>();
+        readonly List<DesignTile> tiles = new List<DesignTile>();
+        readonly System.Windows.Forms.Timer live;
+        CheckedListBox modList; CheckBox startup;
+        bool syncing;
+        static int S(float v) { return Program.S(v); }
+
+        static readonly string[][] Sections = {
+            new[]{"design","Design"}, new[]{"layout","Layout"}, new[]{"usage","AI usage"}, new[]{"accounts","Accounts"}, new[]{"general","General"} };
+
+        public SettingsForm(BarForm owner)
         {
-            Text = "PulseBar settings"; FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen; Font = new Font("Segoe UI", 9f); AutoScaleMode = AutoScaleMode.None; TopMost = true;
-            var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Program.S(14)) };
-            Controls.Add(flow);
-            Func<string, Label> head = t => new Label { Text = t, Font = new Font("Segoe UI Semibold", 9.5f), AutoSize = true, Margin = new Padding(0, Program.S(10), 0, Program.S(4)) };
-            Func<string, Label> note = t => new Label { Text = t, AutoSize = true, MaximumSize = new Size(Program.S(400), 0), ForeColor = SystemColors.GrayText, Margin = new Padding(Program.S(18), 0, 0, Program.S(6)) };
+            bar = owner; w = Program.Cfg.Clone();
+            Text = Program.AppName + " — Settings";
+            FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen; TopMost = true; KeyPreview = true;
+            AutoScaleMode = AutoScaleMode.None; BackColor = T.Bg; ForeColor = T.Text; Font = new Font("Segoe UI", 9f);
+            Icon = Draw.MakeIcon();
+            ClientSize = new Size(S(800), Math.Min(Screen.PrimaryScreen.WorkingArea.Height - S(60), S(660)));
 
-            flow.Controls.Add(head("Show on the taskbar"));
-            foreach (var it in Settings.Catalog)
+            // preview strip, always visible
+            var top = new Panel { Dock = DockStyle.Top, Height = S(124), BackColor = T.Bg };
+            var fH = new Font("Segoe UI Semibold", 13f); var fS = new Font("Segoe UI", 8.25f);
+            top.Paint += (s, e) =>
             {
-                var cb = new CheckBox { Text = it[1], AutoSize = true, Checked = Program.Cfg.Bar.Contains(it[0]), Margin = new Padding(Program.S(4), 0, 0, 0) };
-                items[it[0]] = cb; flow.Controls.Add(cb);
+                Draw.Text(e.Graphics, "Settings", fH, T.Text, S(22), S(12));
+                Draw.TextR(e.Graphics, "Preview with live data · applies when you save", fS, T.Dim, top.Width - S(22), S(20));
+                using (var p = new Pen(T.Line)) e.Graphics.DrawLine(p, 0, top.Height - 1, top.Width, top.Height - 1);
+            };
+            preview = new PictureBox
+            {
+                Location = new Point(S(22), S(50)), Size = new Size(ClientSize.Width - S(44), S(58)),
+                BackColor = T.BarDark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(238, 240, 245), SizeMode = PictureBoxSizeMode.CenterImage
+            };
+            top.Controls.Add(preview);
+
+            // section list
+            var left = new Panel { Dock = DockStyle.Left, Width = S(176), BackColor = T.Bg };
+            left.Paint += (s, e) => { using (var p = new Pen(T.Line)) e.Graphics.DrawLine(p, left.Width - 1, 0, left.Width - 1, left.Height); };
+            int ny = S(16);
+            foreach (var sec in Sections)
+            {
+                var b = new HdrButton(sec[1]) { Toggle = true, Font = new Font("Segoe UI", 9.75f), Tag = sec[0], SelBack = T.Card };
+                b.SetBounds(S(14), ny, S(148), S(36)); ny += S(40);
+                string id = sec[0]; b.Click += (s, e) => ShowPage(id);
+                left.Controls.Add(b); nav.Add(b);
             }
 
-            flow.Controls.Add(head("Behaviour"));
-            var row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(Program.S(4), 0, 0, 0) };
-            row.Controls.Add(new Label { Text = "Refresh every", AutoSize = true, Margin = new Padding(0, Program.S(6), Program.S(6), 0) });
-            interval = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Program.S(90) };
-            interval.Items.AddRange(new object[] { "0.5 s", "1 s", "2 s", "5 s" });
-            interval.SelectedIndex = Program.Cfg.Interval <= 500 ? 0 : Program.Cfg.Interval <= 1000 ? 1 : Program.Cfg.Interval <= 2000 ? 2 : 3;
-            row.Controls.Add(interval); flow.Controls.Add(row);
-            pill = new CheckBox { Text = "Draw a background behind the taskbar text", AutoSize = true, Checked = Program.Cfg.Pill };
-            group = new CheckBox { Text = "Group processes with the same name (like Task Manager)", AutoSize = true, Checked = Program.Cfg.Group };
-            hideFs = new CheckBox { Text = "Hide while a full-screen app is in front", AutoSize = true, Checked = Program.Cfg.HideFullscreen };
-            startup = new CheckBox { Text = "Start PulseBar when I sign in to Windows", AutoSize = true, Checked = Settings.StartWithWindows };
-            foreach (var cb in new[] { pill, group, hideFs, startup }) { cb.Margin = new Padding(Program.S(4), 0, 0, 0); flow.Controls.Add(cb); }
+            // save / cancel
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = S(62), BackColor = T.Bg };
+            bottom.Paint += (s, e) => { using (var p = new Pen(T.Line)) e.Graphics.DrawLine(p, 0, 0, bottom.Width, 0); };
+            var save = new HdrButton("Save") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f) };
+            var cancel = new HdrButton("Cancel") { Font = new Font("Segoe UI", 9.5f), Back = T.Bg };
+            save.SetBounds(ClientSize.Width - S(22) - S(104), S(15), S(104), S(32));
+            cancel.SetBounds(save.Left - S(8) - S(96), S(15), S(96), S(32));
+            save.Click += (s, e) => { Apply(); DialogResult = DialogResult.OK; Close(); };
+            cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+            bottom.Controls.Add(save); bottom.Controls.Add(cancel);
 
-            flow.Controls.Add(head("Claude"));
-            cPlan = new CheckBox { Text = "Show my Claude plan limits (5-hour and weekly)", AutoSize = true, Checked = Program.Cfg.ClaudePlan, Margin = new Padding(Program.S(4), 0, 0, 0) };
-            flow.Controls.Add(cPlan);
-            flow.Controls.Add(note("Uses the Claude Code login saved on this PC (.claude\\.credentials.json) to ask Anthropic for the same numbers /usage shows. Checked every 3 minutes; nothing is sent anywhere else. Covers claude.ai, the desktop app and Claude Code, since they share one plan."));
-            cLocal = new CheckBox { Text = "Count Claude Code tokens used on this PC today", AutoSize = true, Checked = Program.Cfg.ClaudeLocal, Margin = new Padding(Program.S(4), 0, 0, 0) };
-            flow.Controls.Add(cLocal);
-            flow.Controls.Add(note("Reads the local Claude Code history files only. No network."));
+            content = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = T.Bg };
 
-            flow.Controls.Add(head("Gemini / Antigravity"));
-            gPlan = new CheckBox { Text = "Show my Gemini limits (via the Antigravity login)", AutoSize = true, Checked = Program.Cfg.GeminiPlan, Margin = new Padding(Program.S(4), 0, 0, 0) };
-            flow.Controls.Add(gPlan);
-            gPlan.CheckedChanged += (s, e) => { if (gPlan.Checked) items["gemini"].Checked = true; };
-            cPlan.CheckedChanged += (s, e) => { if (cPlan.Checked) items["claude"].Checked = true; };
-            flow.Controls.Add(note("Uses the Antigravity login in Windows Credential Manager to ask Google for your Gemini quota. When that login needs renewing, PulseBar renews it with the app keys built into Antigravity (the same way CodeZeno's monitor does). Checked every 3 minutes."));
+            Controls.Add(content); Controls.Add(left); Controls.Add(bottom); Controls.Add(top);
 
-            flow.Controls.Add(head("ChatGPT / Codex"));
-            xPlan = new CheckBox { Text = "Show my ChatGPT plan limits (via the Codex login)", AutoSize = true, Checked = Program.Cfg.CodexPlan, Margin = new Padding(Program.S(4), 0, 0, 0) };
-            flow.Controls.Add(xPlan);
-            xPlan.CheckedChanged += (s, e) => { if (xPlan.Checked) items["codex"].Checked = true; };
-            flow.Controls.Add(note("Uses the Codex login saved on this PC (.codex\\auth.json) to ask ChatGPT for the same 5-hour / weekly numbers Codex's /status shows. Checked every 3 minutes."));
+            BuildDesign(); BuildLayout(); BuildUsage(); BuildAccounts(); BuildGeneral();
+            ShowPage("design");
+            Changed();
 
-            var btns = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = Program.S(48), Padding = new Padding(Program.S(10)) };
-            var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Width = Program.S(88), Height = Program.S(28) };
-            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Width = Program.S(88), Height = Program.S(28) };
-            btns.Controls.Add(ok); btns.Controls.Add(cancel); Controls.Add(btns);
-            AcceptButton = ok; CancelButton = cancel;
-            ClientSize = new Size(Program.S(460), Math.Min(Screen.PrimaryScreen.WorkingArea.Height - Program.S(40), Program.S(800)));
-            ok.Click += (s, e) => SaveAll();
+            live = new System.Windows.Forms.Timer { Interval = 1500 };
+            live.Tick += (s, e) => UpdatePreview();
+            live.Start();
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); } };
         }
 
-        void SaveAll()
+        protected override void OnHandleCreated(EventArgs e)
         {
-            var c = Program.Cfg;
-            c.Bar = Settings.Catalog.Select(x => x[0]).Where(id => items[id].Checked).ToList();
-            c.Interval = new[] { 500, 1000, 2000, 5000 }[Math.Max(0, interval.SelectedIndex)];
-            c.Pill = pill.Checked; c.Group = group.Checked; c.HideFullscreen = hideFs.Checked;
-            c.ClaudePlan = cPlan.Checked; c.ClaudeLocal = cLocal.Checked;
-            c.CodexPlan = xPlan.Checked; c.GeminiPlan = gPlan.Checked;
-            c.Save();
+            base.OnHandleCreated(e);
+            if (T.Dark)
+            {
+                try { int v = 1; Native.DwmSetWindowAttribute(Handle, 20, ref v, 4); } catch { }
+                try { Native.SetWindowTheme(content.Handle, "DarkMode_Explorer", null); } catch { }
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            live.Stop();
+            if (preview.Image != null) preview.Image.Dispose();
+            foreach (var t in tiles) if (t.Img != null) t.Img.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        public void ShowPage(string id)
+        {
+            foreach (var kv in pages) kv.Value.Visible = kv.Key == id;
+            foreach (var b in nav) { b.Selected = (string)b.Tag == id; b.Invalidate(); }
+            content.AutoScrollPosition = new Point(0, 0);
+        }
+
+        // ---- building blocks
+        FlowLayoutPanel Page(string id)
+        {
+            var p = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = T.Bg, Visible = false, Location = new Point(S(24), S(8)), Margin = Padding.Empty, Padding = new Padding(0, 0, 0, S(16))
+            };
+            content.Controls.Add(p); pages[id] = p; return p;
+        }
+        Label Head(string t) { return new Label { Text = t, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), ForeColor = T.Text, Margin = new Padding(0, S(12), 0, S(4)) }; }
+        Label Sub(string t) { return new Label { Text = t, AutoSize = true, Font = new Font("Segoe UI Semibold", 9.5f), ForeColor = T.Text, Margin = new Padding(0, S(14), 0, S(2)) }; }
+        Label Note(string t) { return new Label { Text = t, AutoSize = true, MaximumSize = new Size(S(560), 0), ForeColor = T.Dim, Margin = new Padding(0, S(2), 0, S(8)) }; }
+        CheckBox Check(string t, bool v, Action<bool> set)
+        {
+            var c = new CheckBox { Text = t, Checked = v, AutoSize = true, ForeColor = T.Text, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(2)) };
+            c.CheckedChanged += (s, e) => { set(c.Checked); Changed(); };
+            return c;
+        }
+        Control Seg(string label, string[][] opts, string cur, Action<string> set)
+        {
+            var row = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = T.Bg, Margin = new Padding(0, S(5), 0, S(3)) };
+            row.Controls.Add(new Label { Text = label, AutoSize = false, Size = new Size(S(116), S(32)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = T.Dim, Margin = Padding.Empty });
+            var holder = new Panel { Height = S(32), BackColor = T.Card, Margin = Padding.Empty };
+            var btns = new List<HdrButton>(); int x = S(3);
+            foreach (var o in opts)
+            {
+                var b = new HdrButton(o[1]) { Toggle = true, Selected = o[0] == cur, Font = Font, Back = T.Card, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White };
+                int bw = TextRenderer.MeasureText(o[1], Font).Width + S(24);
+                b.SetBounds(x, S(3), bw, S(26)); x += bw + S(2);
+                string v = o[0];
+                b.Click += (s, e) => { foreach (var bb in btns) { bb.Selected = bb == s; bb.Invalidate(); } set(v); Changed(); };
+                holder.Controls.Add(b); btns.Add(b);
+            }
+            holder.Width = x + S(1);
+            holder.Paint += (s, e) => { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; };
+            row.Controls.Add(holder);
+            return row;
+        }
+
+        // ---- pages
+        void BuildDesign()
+        {
+            var p = Page("design");
+            p.Controls.Add(Head("Design"));
+            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design."));
+            var grid = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, MaximumSize = new Size(S(560), 0), Width = S(560), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(4)) };
+            foreach (var d in Settings.Designs)
+            {
+                var t = new DesignTile { Id = d[0], Title = d[1], Desc = d[2], Size = new Size(S(270), S(104)), Margin = new Padding(0, 0, S(10), S(10)), Selected = w.Design == d[0] };
+                t.Click += (s, e) => { w.Design = t.Id; foreach (var o in tiles) { o.Selected = o == t; o.Invalidate(); } Changed(); };
+                grid.Controls.Add(t); tiles.Add(t);
+            }
+            p.Controls.Add(grid);
+            p.Controls.Add(Seg("Colours", new[] { new[] { "brand", "Brand" }, new[] { "mono", "Monochrome" }, new[] { "heat", "Traffic light" } }, w.ColorMode, v => w.ColorMode = v));
+            p.Controls.Add(Note("Brand gives each AI its own colour. Traffic light goes green → amber → red as a limit fills up."));
+            p.Controls.Add(Seg("Text size", new[] { new[] { "small", "Small" }, new[] { "normal", "Normal" }, new[] { "large", "Large" } }, w.TextSize, v => w.TextSize = v));
+            p.Controls.Add(Check("Gauges on CPU, memory, GPU, disk and battery too", w.SysGauges, v => w.SysGauges = v));
+            p.Controls.Add(Check("Dark backing behind the strip (helps on light or busy taskbars)", w.Pill, v => w.Pill = v));
+        }
+
+        void BuildLayout()
+        {
+            var p = Page("layout");
+            p.Controls.Add(Head("Layout"));
+            p.Controls.Add(Note("Tick what to show and set the order. Single-line items (CPU, memory, power, battery, and AI limits when only one limit is shown) stack two to a column."));
+            var row = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false, BackColor = T.Bg, Margin = new Padding(0, S(6), 0, S(6)) };
+            modList = new CheckedListBox
+            {
+                Size = new Size(S(320), S(250)), BorderStyle = BorderStyle.None, BackColor = T.Card, ForeColor = T.Text, CheckOnClick = true,
+                IntegralHeight = false, Font = new Font("Segoe UI", 10f), Margin = new Padding(0, 0, S(12), 0)
+            };
+            foreach (var id in w.FullOrder())
+                modList.Items.Add(new ModItem { Id = id, Name = Settings.Catalog.First(c => c[0] == id)[1] }, w.Bar.Contains(id));
+            modList.ItemCheck += (s, e) => { if (!syncing) BeginInvoke((MethodInvoker)SyncList); };
+            var col = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, BackColor = T.Bg, Margin = Padding.Empty };
+            Action<int> move = dir =>
+            {
+                int i = modList.SelectedIndex, j = i + dir;
+                if (i < 0 || j < 0 || j >= modList.Items.Count) return;
+                syncing = true;
+                object a = modList.Items[i], b = modList.Items[j];
+                bool ca = modList.GetItemChecked(i), cb = modList.GetItemChecked(j);
+                modList.Items[i] = b; modList.SetItemChecked(i, cb);
+                modList.Items[j] = a; modList.SetItemChecked(j, ca);
+                modList.SelectedIndex = j;
+                syncing = false;
+                SyncList();
+            };
+            foreach (var spec in new[] { new object[] { "▲  Move up", -1 }, new object[] { "▼  Move down", 1 } })
+            {
+                var b = new HdrButton((string)spec[0]) { Back = T.Bg, SelBack = T.Card, Font = Font, Size = new Size(S(124), S(32)), Margin = new Padding(0, 0, 0, S(6)) };
+                int dir = (int)spec[1]; b.Click += (s, e) => move(dir);
+                b.Paint += (s, e) => { using (var pen = new Pen(T.Line)) using (var path = Draw.Round(new RectangleF(0, 0, b.Width - 1, b.Height - 1), S(5))) { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.DrawPath(pen, path); } };
+                col.Controls.Add(b);
+            }
+            row.Controls.Add(modList); row.Controls.Add(col);
+            p.Controls.Add(row);
+            p.Controls.Add(Note("If the taskbar runs out of room, reset times are hidden and gauges narrowed first, then items drop off from the bottom of this list."));
+        }
+
+        void SyncList()
+        {
+            var items = modList.Items.Cast<ModItem>().ToList();
+            w.Order = items.Select(m => m.Id).ToList();
+            w.Bar = items.Where((m, i) => modList.GetItemChecked(i)).Select(m => m.Id).ToList();
+            Changed();
+        }
+
+        void EnsureShown(string id)
+        {
+            if (!w.Bar.Contains(id)) w.Bar.Add(id);
+            if (modList == null) return;
+            for (int i = 0; i < modList.Items.Count; i++)
+                if (((ModItem)modList.Items[i]).Id == id && !modList.GetItemChecked(i)) { syncing = true; modList.SetItemChecked(i, true); syncing = false; }
+        }
+
+        void BuildUsage()
+        {
+            var p = Page("usage");
+            p.Controls.Add(Head("How AI usage reads"));
+            p.Controls.Add(Seg("Show", new[] { new[] { "used", "Used" }, new[] { "left", "Remaining" } }, w.UsageDir, v => w.UsageDir = v));
+            p.Controls.Add(Note("Used: 30% means 30% of the limit is spent. Remaining: the same limit reads 70%, and the gauge empties as you go."));
+            p.Controls.Add(Seg("Reset time", new[] { new[] { "countdown", "Countdown · 3h" }, new[] { "clock", "Clock · 21:10" }, new[] { "off", "Hidden" } }, w.ResetFmt, v => w.ResetFmt = v));
+            p.Controls.Add(Seg("Limits", new[] { new[] { "both", "5-hour + weekly" }, new[] { "5h", "5-hour only" }, new[] { "7d", "Weekly only" } }, w.Windows, v => w.Windows = v));
+            p.Controls.Add(Note("Showing one limit puts each AI on a single line with its icon, so two AIs share a column."));
+            p.Controls.Add(Seg("Segments", new[] { new[] { "5", "5" }, new[] { "8", "8" }, new[] { "10", "10" }, new[] { "12", "12" } }, w.Segs.ToString(), v => w.Segs = int.Parse(v)));
+            p.Controls.Add(Note("Number of blocks in the Segments design."));
+        }
+
+        void BuildAccounts()
+        {
+            var p = Page("accounts");
+            p.Controls.Add(Head("Accounts"));
+            p.Controls.Add(Note("Each one reads a login that's already on this PC and asks that company for your plan limits, every 3 minutes. Nothing is sent anywhere else."));
+            p.Controls.Add(Sub("Claude"));
+            p.Controls.Add(Check("Show my Claude plan limits", w.ClaudePlan, v => { w.ClaudePlan = v; if (v) EnsureShown("claude"); }));
+            p.Controls.Add(Note("Uses Claude Code's login (.claude\\.credentials.json) and shows the same numbers as /usage. Covers claude.ai, the desktop app and Claude Code."));
+            p.Controls.Add(Check("When limits are off, show Claude Code tokens used today", w.ClaudeLocal, v => w.ClaudeLocal = v));
+            p.Controls.Add(Sub("ChatGPT / Codex"));
+            p.Controls.Add(Check("Show my ChatGPT plan limits", w.CodexPlan, v => { w.CodexPlan = v; if (v) EnsureShown("codex"); }));
+            p.Controls.Add(Note("Uses the Codex login (.codex\\auth.json), the same numbers Codex's /status shows."));
+            p.Controls.Add(Sub("Gemini"));
+            p.Controls.Add(Check("Show my Gemini limits", w.GeminiPlan, v => { w.GeminiPlan = v; if (v) EnsureShown("gemini"); }));
+            p.Controls.Add(Note("Uses the Antigravity login in Windows Credential Manager. When it needs renewing, the app keys built into Antigravity are used, as CodeZeno's monitor does."));
+        }
+
+        void BuildGeneral()
+        {
+            var p = Page("general");
+            p.Controls.Add(Head("General"));
+            string cur = w.Interval <= 500 ? "500" : w.Interval <= 1000 ? "1000" : w.Interval <= 2000 ? "2000" : "5000";
+            p.Controls.Add(Seg("Refresh", new[] { new[] { "500", "0.5 s" }, new[] { "1000", "1 s" }, new[] { "2000", "2 s" }, new[] { "5000", "5 s" } }, cur, v => w.Interval = int.Parse(v)));
+            startup = Check("Start when I sign in to Windows", Settings.StartWithWindows, v => { });
+            p.Controls.Add(startup);
+            p.Controls.Add(Check("Group processes with the same name (like Task Manager)", w.Group, v => w.Group = v));
+            p.Controls.Add(Check("Hide while a full-screen app is in front", w.HideFullscreen, v => w.HideFullscreen = v));
+            var back = new HdrButton("Put the strip back next to the tray") { Back = T.Bg, Font = Font, Size = new Size(S(260), S(32)), Margin = new Padding(0, S(10), 0, 0) };
+            back.Paint += (s, e) => { using (var pen = new Pen(T.Line)) using (var path = Draw.Round(new RectangleF(0, 0, back.Width - 1, back.Height - 1), S(5))) { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.DrawPath(pen, path); } };
+            back.Click += (s, e) => { w.OffsetX = -1; Changed(); };
+            p.Controls.Add(back);
+            p.Controls.Add(Note(" "));
+            p.Controls.Add(Note(Program.AppName + " · settings are kept in " + Settings.Dir));
+        }
+
+        // ---- preview
+        void Changed() { UpdatePreview(); UpdateTiles(); }
+
+        void UpdatePreview()
+        {
+            if (bar == null) return;
+            using (var bmp = bar.RenderPreview(w, false))
+            {
+                var img = Fit(bmp, preview.Width - S(12), preview.Height);
+                var old = preview.Image; preview.Image = img; if (old != null) old.Dispose();
+            }
+        }
+
+        void UpdateTiles()
+        {
+            foreach (var t in tiles)
+            {
+                var s2 = w.Clone();
+                s2.Design = t.Id; s2.Pill = false;
+                s2.Bar = new List<string> { "cpu", "ram", "claude" }; s2.Order = new List<string>(s2.Bar);
+                s2.ClaudePlan = true;
+                var old = t.Img; t.Img = bar.RenderPreview(s2, true); if (old != null) old.Dispose();
+                t.Invalidate();
+            }
+        }
+
+        static Bitmap Fit(Bitmap b, int mw, int mh)
+        {
+            float sc = Math.Min(1f, Math.Min(mw / (float)b.Width, mh / (float)b.Height));
+            int w = Math.Max(1, (int)(b.Width * sc)), h = Math.Max(1, (int)(b.Height * sc));
+            var r = new Bitmap(w, h);
+            using (var g = Graphics.FromImage(r)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, w, h); }
+            return r;
+        }
+
+        void Apply()
+        {
+            Program.Cfg = w;
+            w.Save();
             if (startup.Checked != Settings.StartWithWindows) Settings.StartWithWindows = startup.Checked;
         }
     }
