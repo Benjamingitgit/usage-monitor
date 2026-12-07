@@ -38,6 +38,9 @@ namespace UsageMonitor
         [STAThread]
         static void Main(string[] args)
         {
+            // Claude Code session logs can sit deeper than MAX_PATH (260); allow \\?\ long paths.
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             if (args.Length > 0 && args[0] == "--purge-memory") { Environment.Exit(MemoryTool.Purge()); return; }
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
@@ -1204,6 +1207,7 @@ namespace UsageMonitor
         {
             string dir = Path.Combine(Home, ".claude", "projects");
             if (!Directory.Exists(dir)) { lock (Lock) LocalStatus = "No Claude Code history on this PC."; return; }
+            if (!dir.StartsWith(@"\\")) dir = @"\\?\" + dir;   // session folders can exceed MAX_PATH
             var now = DateTime.Now;
             var cutoff = now.Date < now.AddHours(-5) ? now.Date : now.AddHours(-5);
             foreach (var f in Directory.EnumerateFiles(dir, "*.jsonl", SearchOption.AllDirectories))
