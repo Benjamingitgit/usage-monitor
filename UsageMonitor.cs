@@ -68,6 +68,7 @@ namespace UsageMonitor
         // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
+            new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan speed"}, new[]{"boardfan","CPU / case fan speeds"},
             new[]{"net","Network  ↓ / ↑"},
             new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
@@ -82,7 +83,7 @@ namespace UsageMonitor
             new[]{"cards","Cards","Each group on its own soft tile"},
             new[]{"minimal","Minimal","Numbers only, nothing else"} };
 
-        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
@@ -131,14 +132,14 @@ namespace UsageMonitor
                 "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs,
                 "gaugepct=" + GaugePct, "gappct=" + GapPct, "linepct=" + LinePct,
                 "cardh=" + CardH, "cardpad=" + CardPad, "cardradius=" + CardRadius, "cardalpha=" + CardAlpha, "cardborder=" + B(CardBorder),
-                "ver=2" };
+                "ver=3" };
         }
         static string B(bool b) { return b ? "1" : "0"; }
 
         public static Settings FromLines(IEnumerable<string> lines)
         {
             var s = new Settings();
-            bool sawVer = false;
+            int ver = 1;
             foreach (var line in lines)
             {
                 int i = line.IndexOf('='); if (i < 1) continue;
@@ -174,16 +175,27 @@ namespace UsageMonitor
                     case "cardradius": int.TryParse(v, out s.CardRadius); break;
                     case "cardalpha": int.TryParse(v, out s.CardAlpha); break;
                     case "cardborder": s.CardBorder = b; break;
-                    case "ver": sawVer = true; break;
+                    case "ver": int.TryParse(v, out ver); break;
                 }
             }
-            if (!sawVer)
+            if (ver < 2)
             {
                 // version 2 added session power stats; put them right after "power" for people upgrading
                 foreach (var lst in new[] { s.Bar, s.Order })
                 {
                     int i = lst.IndexOf("power");
                     if (i >= 0 && !lst.Contains("pavg")) { lst.Insert(i + 1, "session"); lst.Insert(i + 1, "pavg"); }
+                }
+            }
+            if (ver < 3)
+            {
+                // version 3 added temperatures and fans; switch them on, next to GPU / CPU
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    if (lst.Count == 0 || lst.Contains("cputemp")) continue;
+                    // a hidden GPU item may sit at the far end, where the strip drops items first
+                    int i = lst.IndexOf(s.Bar.Contains("gpu") ? "gpu" : "cpu");
+                    lst.InsertRange(i + 1, new[] { "cputemp", "gputemp", "gpufan", "boardfan" });
                 }
             }
             s.GaugePct = Math.Max(40, Math.Min(250, s.GaugePct)); s.GapPct = Math.Max(30, Math.Min(250, s.GapPct)); s.LinePct = Math.Max(80, Math.Min(140, s.LinePct));
@@ -1573,7 +1585,7 @@ namespace UsageMonitor
         class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public string BoardFans = ""; public double CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
 
         void Fonts()
         {
@@ -1780,9 +1792,9 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 900, BoardFans = "Fan #1 1200 RPM  ·  Fan #2 1400 RPM", Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFans = s.BoardFans, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1850,6 +1862,28 @@ namespace UsageMonitor
                             single(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%",
                                              Gauge = C.SysGauges, Frac = v / 100, Accent = T.M(id, dk),
                                              ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
+                            break;
+                        }
+                    case "cputemp": case "gputemp":
+                        {
+                            double v = id == "cputemp" ? s.CpuTemp : s.GpuTemp;
+                            single(new Row { Label = id == "cputemp" ? "CPU" : "GPU", Value = double.IsNaN(v) ? "n/a" : F.Num(v, 0) + " °C", Tmpl = "100 °C",
+                                             ValColor = v >= 85 ? T.Red : v >= 70 ? T.Amber : Color.Empty });
+                            break;
+                        }
+                    case "gpufan":
+                        single(new Row { Label = "GFAN", Value = double.IsNaN(s.GpuFan) ? "n/a" : F.Num(s.GpuFan, 0) + " rpm", Tmpl = "8888 rpm" });
+                        break;
+                    case "boardfan":
+                        {
+                            if (s.BoardFans.Length == 0) { single(new Row { Label = "FAN", Value = "n/a", Tmpl = "8888 rpm" }); break; }
+                            foreach (var fan in s.BoardFans.Split(new[] { "  ·  " }, StringSplitOptions.None))
+                            {
+                                // "Fan #1 1200 RPM" -> label F1, value 1200 rpm
+                                var w = fan.Split(' '); if (w.Length < 3) continue;
+                                string name = string.Join(" ", w.Take(w.Length - 2)).Replace("Fan #", "F");
+                                single(new Row { Label = name, Value = w[w.Length - 2] + " rpm", Tmpl = "8888 rpm" });
+                            }
                             break;
                         }
                     case "net":
