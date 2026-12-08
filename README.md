@@ -7,6 +7,7 @@ A small Windows taskbar strip for the numbers you actually check:
 - **AI plan limits**: Claude, ChatGPT (via the Codex login) and Gemini (via the Antigravity login). Each shows the 5-hour and weekly limits with time until reset.
 - **Battery power** like HWiNFO: watts now plus the **session average, minimum and maximum**, a **session stopwatch**, and **battery life left** projected from the session average. Reset the session anytime (right-click → Reset). The panel adds voltage, capacity, energy used and min/max/average for everything.
 - **CPU, memory, GPU, disk, network**, plus a Task Manager–style process list with each app's estimated share of battery draw.
+- **GPU temperature and fan speed**, read from the display driver with no admin rights. CPU temperature and motherboard (CPU and case) fans are [optional](#cpu-temperature-and-board-fans) and show *Not available* until set up.
 
 It runs natively on ARM64 (Snapdragon) and x64. It's plain .NET Framework 4.8, so it builds with the C# compiler already in Windows, with nothing to download.
 
@@ -22,6 +23,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 This builds the app into `%LOCALAPPDATA%\Programs\UsageMonitor`, starts it, and sets it to start when you sign in. Run it again after pulling changes to update.
 
 To remove it, run `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`. Add `-Settings` to delete your settings too.
+
+## CPU temperature and board fans
+
+Windows only exposes these through a kernel driver. To add them (x64 only), open PowerShell **as administrator** in this folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-sensors.ps1
+```
+
+It installs the [PawnIO](https://pawnio.eu/) driver, downloads [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) from nuget.org, and builds a small helper into `Program Files\UsageMonitorSensor` that runs elevated at sign-in. Usage Monitor itself stays unelevated and only reads the helper's output. Remove it with `uninstall-sensors.ps1`.
 
 ## Designs
 

@@ -410,11 +410,82 @@ namespace UsageMonitor
         }
     }
 
+    // ------------------------------------------------------------------ GPU temperature and fan
+    // Asks the display driver, as Task Manager does. Needs no admin rights or extra library.
+    static class GpuSensor
+    {
+        [StructLayout(LayoutKind.Sequential)] struct AdapterInfo { public uint Handle; public uint LuidLow; public int LuidHigh; public uint Sources; public int PresentRegions; }
+        [StructLayout(LayoutKind.Sequential)] struct EnumAdapters { public uint Count; public IntPtr Adapters; }
+        [StructLayout(LayoutKind.Sequential)] struct Query { public uint Handle; public int Type; public IntPtr Data; public uint Size; }
+        [StructLayout(LayoutKind.Sequential)] struct PerfData { public uint PhysicalAdapter; public ulong MemFreq, MaxMemFreq, MaxMemFreqOC, MemBandwidth, PcieBandwidth; public uint FanRpm, Power, TempDeciC; public byte PowerStateOverride; }
+        [DllImport("gdi32.dll")] static extern int D3DKMTEnumAdapters2(ref EnumAdapters e);
+        [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref Query q);
+        [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref uint handle);
+        const int AdapterPerfData = 62, MaxAdapters = 16;
+
+        // Hottest adapter that reports a temperature; both values stay NaN when none does.
+        public static void Read(out double tempC, out double fanRpm)
+        {
+            tempC = fanRpm = double.NaN;
+            int step = Marshal.SizeOf(typeof(AdapterInfo)), size = Marshal.SizeOf(typeof(PerfData));
+            var list = Marshal.AllocHGlobal(step * MaxAdapters);
+            var data = Marshal.AllocHGlobal(size);
+            try
+            {
+                var e = new EnumAdapters { Count = MaxAdapters, Adapters = list };
+                if (D3DKMTEnumAdapters2(ref e) != 0) return;
+                for (int i = 0; i < e.Count; i++)
+                {
+                    var a = (AdapterInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * step), typeof(AdapterInfo));
+                    Marshal.StructureToPtr(new PerfData(), data, false);
+                    var q = new Query { Handle = a.Handle, Type = AdapterPerfData, Data = data, Size = (uint)size };
+                    if (D3DKMTQueryAdapterInfo(ref q) == 0)
+                    {
+                        var p = (PerfData)Marshal.PtrToStructure(data, typeof(PerfData));
+                        double t = p.TempDeciC / 10.0;
+                        if (t > 0 && t < 150 && (double.IsNaN(tempC) || t > tempC)) { tempC = t; fanRpm = p.FanRpm; }
+                    }
+                    D3DKMTCloseAdapter(ref a.Handle);
+                }
+            }
+            finally { Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(data); }
+        }
+    }
+
+    // ------------------------------------------------------------------ CPU temperature and board fans
+    // Written by the optional elevated helper (install-sensors.ps1); nothing here needs admin.
+    static class BoardSensor
+    {
+        static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"UsageMonitorSensor\sensors.txt");
+
+        // cpuTemp stays NaN and fans stays empty when the helper isn't installed or has stopped.
+        public static void Read(out double cpuTemp, out string fans)
+        {
+            cpuTemp = double.NaN; fans = "";
+            var info = new FileInfo(File_);
+            if (!info.Exists || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 15) return;
+            var list = new List<string>();
+            using (var r = new StreamReader(new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                for (string line = r.ReadLine(); line != null; line = r.ReadLine())
+                {
+                    double v;
+                    int bar = line.LastIndexOf('|');
+                    if (line.StartsWith("cpuTemp=") && double.TryParse(line.Substring(8), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) cpuTemp = v;
+                    else if (line.StartsWith("fan=") && bar > 4) list.Add(line.Substring(4, bar - 4) + " " + line.Substring(bar + 1) + " RPM");
+                }
+            fans = string.Join("  ·  ", list);
+        }
+    }
+
     // ------------------------------------------------------------------ system sampler
     class Sampler
     {
         public readonly object Lock = new object();
         public double Cpu = double.NaN, Ram = double.NaN, RamUsed, RamTotal, Gpu = double.NaN, Disk = double.NaN, DiskR, DiskW, Down, Up;
+        public double GpuTemp = double.NaN, GpuFan = double.NaN, CpuTemp = double.NaN;
+        public string BoardFans = "";
+        public Stat sGpuTemp = new Stat(), sGpuFan = new Stat(), sCpuTemp = new Stat();
+        public Ring hGpuTemp = new Ring(300), hGpuFan = new Ring(300), hCpuTemp = new Ring(300);
         public bool HasBattery, OnAC, Charging;
         public double RateW = double.NaN, Volt = double.NaN, RemainWh = double.NaN, FullWh = double.NaN, DesignWh = double.NaN, Level = double.NaN;
         public Stat sRate = new Stat(), sVolt = new Stat(), sRemain = new Stat(), sLevel = new Stat(), sCpu = new Stat(), sGpu = new Stat(), sRam = new Stat(), sDown = new Stat(), sUp = new Stat();
@@ -444,7 +515,7 @@ namespace UsageMonitor
         {
             lock (Lock)
             {
-                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp }) s.Reset();
+                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp, sGpuTemp, sGpuFan, sCpuTemp }) s.Reset();
                 ResetAt = DateTime.Now; DrawnWh = ChargedWh = 0; hPow.Clear();
             }
         }
@@ -628,6 +699,11 @@ namespace UsageMonitor
             double up = (lastTx >= 0 && dt > 0) ? Math.Max(0, (tx - lastTx) / dt) : 0;
             lastRx = rx; lastTx = tx;
 
+            double gpuTemp = double.NaN, gpuFan = double.NaN;
+            try { GpuSensor.Read(out gpuTemp, out gpuFan); } catch { }
+            double cpuTemp = double.NaN; string boardFans = "";
+            try { BoardSensor.Read(out cpuTemp, out boardFans); } catch { }
+
             // battery (same WMI source HWiNFO uses)
             bool has = false, online = false, charging = false;
             double cr = 0, dis = 0, volt = 0, rem = 0; int nb = 0;
@@ -665,6 +741,10 @@ namespace UsageMonitor
                     if (dt > 0) { if (RateW < 0) { DrawnWh += -RateW * dt / 3600; DrawnAll += -RateW * dt / 3600; } else { ChargedWh += RateW * dt / 3600; ChargedAll += RateW * dt / 3600; } }
                     hPow.Add(-RateW);
                 }
+                GpuTemp = gpuTemp; GpuFan = gpuFan;
+                CpuTemp = cpuTemp; BoardFans = boardFans;
+                sCpuTemp.Add(CpuTemp, dt); hCpuTemp.Add(CpuTemp);
+                sGpuTemp.Add(GpuTemp, dt); sGpuFan.Add(GpuFan, dt); hGpuTemp.Add(GpuTemp); hGpuFan.Add(GpuFan);
                 hCpu.Add(Cpu); hRam.Add(Ram); hGpu.Add(Gpu); hDisk.Add(Disk); hDown.Add(Down); hUp.Add(Up);
             }
         }
@@ -2314,7 +2394,19 @@ namespace UsageMonitor
                 Tile(new Rectangle(p, y, tw, th), "Disk", F.Pct(s.Disk), F.Rate(s.DiskR + s.DiskW), s.hDisk.Values(), 100, T.M("disk", T.Dark));
                 Tile(new Rectangle(p + tw + gap, y, tw, th), "Download", F.Rate(s.Down), "", s.hDown.Values(), 0, T.M("down", T.Dark));
                 Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "Upload", F.Rate(s.Up), "", s.hUp.Values(), 0, T.M("up", T.Dark));
-                y += th;
+                y += th + gap;
+                const string na = "Not available";
+                bool hasTemp = !double.IsNaN(s.GpuTemp), hasFan = !double.IsNaN(s.GpuFan);
+                bool hasCpuTemp = !double.IsNaN(s.CpuTemp);
+                Tile(new Rectangle(p, y, tw, th), "CPU temp", hasCpuTemp ? F.Num(s.CpuTemp, 0) + " °C" : na, "", hasCpuTemp ? s.hCpuTemp.Values() : new double[0], 100, T.M("cpu", T.Dark));
+                Tile(new Rectangle(p + tw + gap, y, tw, th), "GPU temp", hasTemp ? F.Num(s.GpuTemp, 0) + " °C" : na, "", hasTemp ? s.hGpuTemp.Values() : new double[0], 100, T.M("gpu", T.Dark));
+                Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "GPU fan", hasFan ? F.Num(s.GpuFan, 0) + " RPM" : na, hasFan && s.GpuFan == 0 ? "stopped" : "", hasFan ? s.hGpuFan.Values() : new double[0], 0, T.M("gpu", T.Dark));
+                y += th + gap;
+                Draw.Text(g, "CPU / case fans", fLbl, T.Dim, p + S(2), y);
+                // one line per three fans, so a full board doesn't run off the panel
+                var fans = s.BoardFans.Length > 0 ? s.BoardFans.Split(new[] { "  ·  " }, StringSplitOptions.None) : new[] { na };
+                for (int i = 0; i < fans.Length; i += 3, y += S(17))
+                    Draw.TextR(g, string.Join("  ·  ", fans.Skip(i).Take(3)), fSmall, T.Text, W - p - S(2), y);
 
                 // ---- battery + stats table
                 var since = DateTime.Now - s.ResetAt;
@@ -2331,7 +2423,13 @@ namespace UsageMonitor
                 }
                 rows.Add(Tuple.Create("CPU", s.sCpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("GPU", s.sGpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
-                rows.Add(Tuple.Create("Memory", s.sRam, (Func<double, string>)(v => F.Num(v, 1) + " %")));
+                if (hasCpuTemp) rows.Add(Tuple.Create("CPU temp", s.sCpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                if (hasTemp)
+                {
+                    rows.Add(Tuple.Create("GPU temp", s.sGpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                    rows.Add(Tuple.Create("GPU fan", s.sGpuFan, (Func<double, string>)(v => F.Num(v, 0) + " RPM")));
+                }
+                rows.Add(Tuple.Create("Memory", s.sRam,(Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("Download", s.sDown, (Func<double, string>)(v => F.Rate(v))));
                 rows.Add(Tuple.Create("Upload", s.sUp, (Func<double, string>)(v => F.Rate(v))));
 
