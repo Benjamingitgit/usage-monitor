@@ -87,6 +87,7 @@ namespace UsageMonitor
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
+        public string ScreenName = "";          // empty = the main screen
         public bool Pill = false;
         public bool ClaudePlan = false, CodexPlan = false, GeminiPlan = false, ClaudeLocal = true;
         public bool Group = true;
@@ -125,7 +126,7 @@ namespace UsageMonitor
         {
             return new[] {
                 "bar=" + string.Join(",", Bar), "order=" + string.Join(",", FullOrder()),
-                "interval=" + Interval, "offsetx=" + OffsetX, "pill=" + B(Pill),
+                "interval=" + Interval, "offsetx=" + OffsetX, "screen=" + ScreenName, "pill=" + B(Pill),
                 "claudeplan=" + B(ClaudePlan), "codexplan=" + B(CodexPlan), "geminiplan=" + B(GeminiPlan), "claudelocal=" + B(ClaudeLocal),
                 "group=" + B(Group), "hidefullscreen=" + B(HideFullscreen),
                 "design=" + Design, "colormode=" + ColorMode, "textsize=" + TextSize, "sysgauges=" + B(SysGauges),
@@ -151,6 +152,7 @@ namespace UsageMonitor
                     case "bar": s.Bar = list(); break;
                     case "order": s.Order = list(); break;
                     case "interval": int.TryParse(v, out s.Interval); break;
+                    case "screen": s.ScreenName = v; break;
                     case "offsetx": int.TryParse(v, out s.OffsetX); break;
                     case "pill": s.Pill = b; break;
                     case "claudeplan": s.ClaudePlan = b; break;
@@ -1444,27 +1446,57 @@ namespace UsageMonitor
     // ------------------------------------------------------------------ taskbar strip
     static class TaskbarProbe
     {
-        public static volatile int IconsRight = -1;
+        public const int Unknown = int.MinValue;   // screens left of the main one have negative x
+        public static volatile int IconsRight = Unknown, TrayLeft = Unknown;
+        static IntPtr target;
+        static readonly AutoResetEvent wake = new AutoResetEvent(false);
+
+        // the taskbar on that screen, or the main one if the screen is gone or has none
+        public static IntPtr On(string screen)
+        {
+            if (!string.IsNullOrEmpty(screen) && screen != Screen.PrimaryScreen.DeviceName)
+                for (IntPtr h = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_SecondaryTrayWnd", null); h != IntPtr.Zero; h = Native.FindWindowEx(IntPtr.Zero, h, "Shell_SecondaryTrayWnd", null))
+                    if (Screen.FromHandle(h).DeviceName == screen) return h;
+            return Native.FindWindow("Shell_TrayWnd", null);
+        }
+
+        // screens that have a taskbar, left to right
+        public static List<string> Screens()
+        {
+            var main = Native.FindWindow("Shell_TrayWnd", null);
+            return Screen.AllScreens.OrderBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top)
+                .Where(s => s.Primary || On(s.DeviceName) != main).Select(s => s.DeviceName).ToList();
+        }
+
+        public static void Watch(IntPtr taskbar)
+        {
+            if (taskbar == target) return;
+            target = taskbar; IconsRight = TrayLeft = Unknown; wake.Set();
+        }
+
         public static void Start()
         {
-            var th = new Thread(() => { while (true) { try { Probe(); } catch { } Thread.Sleep(6000); } }) { IsBackground = true, Name = "probe" };
+            var th = new Thread(() => { while (true) { try { Probe(); } catch { } wake.WaitOne(6000); } }) { IsBackground = true, Name = "probe" };
             th.SetApartmentState(ApartmentState.MTA); th.Start();
         }
         static void Probe()
         {
-            IntPtr tray = Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
+            IntPtr tray = target != IntPtr.Zero ? target : Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
             var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
             var all = root.FindAll(System.Windows.Automation.TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
-            double right = -1;
+            int right = Unknown, left = int.MaxValue;
             foreach (System.Windows.Automation.AutomationElement e in all)
             {
                 var c = e.Current; string cls = c.ClassName ?? "", id = c.AutomationId ?? "";
                 bool icon = cls.Contains("TaskListButton") || id == "StartButton" || id == "SearchButton" || id == "TaskViewButton" || id == "WidgetsButton" || id == "CopilotButton";
-                if (!icon) continue;
+                bool clock = id == "SystemTrayIcon";
+                if (!icon && !clock) continue;
                 var r = c.BoundingRectangle; if (r.IsEmpty || r.Width <= 0) continue;
-                right = Math.Max(right, r.Right);
+                if (icon) right = Math.Max(right, (int)r.Right);
+                else left = Math.Min(left, (int)r.Left);
             }
-            IconsRight = (int)right;
+            if (target != IntPtr.Zero && tray != target) return;
+            IconsRight = right; TrayLeft = left == int.MaxValue ? Unknown : left;
         }
     }
 
@@ -1493,6 +1525,10 @@ namespace UsageMonitor
             menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
                 MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
             menu.Items.Add("Put back next to the tray", null, (s, e) => { Program.Cfg.OffsetX = -1; Program.Cfg.Save(); Tick(); });
+            menu.Items.Add("Move to the other screen", null, (s, e) =>
+            {
+                if (!MoveScreen()) tray.ShowBalloonTip(6000, Program.AppName, NoOtherTaskbar, ToolTipIcon.Info);
+            });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
             tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = Program.AppName, Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
@@ -1515,6 +1551,24 @@ namespace UsageMonitor
         }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override void OnLoad(EventArgs e) { base.OnLoad(e); timer.Start(); Tick(); }
+        public const string NoOtherTaskbar = "No other screen has a taskbar. In Windows Settings > Personalisation > Taskbar > Taskbar behaviours, turn on \"Show my taskbar on all displays\".";
+
+        // next screen with a taskbar, next to its clock
+        public bool MoveScreen()
+        {
+            var screens = TaskbarProbe.Screens();
+            if (screens.Count < 2) return false;
+            string cur = screens.Contains(Program.Cfg.ScreenName) ? Program.Cfg.ScreenName : Screen.PrimaryScreen.DeviceName;
+            SetScreen(screens[(screens.IndexOf(cur) + 1) % screens.Count], -1);
+            return true;
+        }
+
+        void SetScreen(string screen, int offsetX)
+        {
+            Program.Cfg.ScreenName = screen == Screen.PrimaryScreen.DeviceName ? "" : screen;
+            Program.Cfg.OffsetX = offsetX; Program.Cfg.Save(); Tick();
+        }
+
         public void ApplySettings() { timer.Interval = Program.Cfg.Interval; Tick(); }
 
         void Tick()
@@ -2006,7 +2060,9 @@ namespace UsageMonitor
 
         void Render()
         {
-            Native.RECT tb; IntPtr trayWnd = Native.FindWindow("Shell_TrayWnd", null);
+            // while dragging, follow the mouse from one screen's taskbar to the other
+            Native.RECT tb; IntPtr trayWnd = TaskbarProbe.On(down && moved ? Screen.FromPoint(Cursor.Position).DeviceName : C.ScreenName);
+            TaskbarProbe.Watch(trayWnd);
             int h, x, y; List<Chip> chips;
             using (var mb = new Bitmap(1, 1)) using (var mg = Graphics.FromImage(mb))
             {
@@ -2015,7 +2071,10 @@ namespace UsageMonitor
                 {
                     h = tb.Bottom - tb.Top; y = tb.Top;
                     Native.RECT nr; IntPtr notify = Native.FindWindowEx(trayWnd, IntPtr.Zero, "TrayNotifyWnd", null);
-                    int trayLeft = (notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > tb.Left + (tb.Right - tb.Left) / 2) ? nr.Left : tb.Right - S(330);
+                    // other screens have no tray window, only a clock that the probe finds
+                    int clock = TaskbarProbe.TrayLeft, mid = tb.Left + (tb.Right - tb.Left) / 2;
+                    int trayLeft = notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > mid ? nr.Left
+                                 : clock > mid && clock < tb.Right ? clock : tb.Right - S(notify != IntPtr.Zero ? 330 : 130);
                     int icons = TaskbarProbe.IconsRight;
                     bool dragging = down && moved;
                     // room available: from the icons (or where you dragged it) up to the tray
@@ -2023,7 +2082,7 @@ namespace UsageMonitor
                     if (!dragging)
                     {
                         if (C.OffsetX >= 0) avail = trayLeft - (tb.Left + C.OffsetX) - S(4);
-                        else if (icons > 0 && trayLeft > icons) avail = trayLeft - icons - S(8);
+                        else if (icons != TaskbarProbe.Unknown && trayLeft > icons) avail = trayLeft - icons - S(8);
                     }
                     if (Total(chips) > avail)
                     {
@@ -2044,7 +2103,7 @@ namespace UsageMonitor
                 }
             }
 
-            bool hide = C.HideFullscreen && ForegroundIsFullscreen();
+            bool hide = C.HideFullscreen && ForegroundIsFullscreen(Screen.FromPoint(new Point(x, y + h / 2)).DeviceName);
             if (hide) { if (Visible) Visible = false; return; }
             if (!Visible) Visible = true;
 
@@ -2052,14 +2111,16 @@ namespace UsageMonitor
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         }
 
-        static bool ForegroundIsFullscreen()
+        // only a full-screen app on the strip's own screen counts
+        static bool ForegroundIsFullscreen(string stripScreen)
         {
             IntPtr fg = Native.GetForegroundWindow(); if (fg == IntPtr.Zero) return false;
             var sb = new StringBuilder(64); Native.GetClassName(fg, sb, 64);
             string cls = sb.ToString();
             if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
             Native.RECT r; if (!Native.GetWindowRect(fg, out r)) return false;
-            var scr = Screen.FromHandle(fg).Bounds;
+            var on = Screen.FromHandle(fg); if (on.DeviceName != stripScreen) return false;
+            var scr = on.Bounds;
             return r.Left <= scr.Left && r.Top <= scr.Top && r.Right >= scr.Right && r.Bottom >= scr.Bottom;
         }
 
@@ -2107,8 +2168,8 @@ namespace UsageMonitor
                 down = false;
                 if (moved)
                 {
-                    Native.RECT tb; IntPtr t = Native.FindWindow("Shell_TrayWnd", null);
-                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) { Program.Cfg.OffsetX = Math.Max(0, Left - tb.Left); Program.Cfg.Save(); }
+                    Native.RECT tb; IntPtr t = TaskbarProbe.On(Screen.FromPoint(Cursor.Position).DeviceName);
+                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) SetScreen(Screen.FromHandle(t).DeviceName, Math.Max(0, Left - tb.Left));
                 }
                 else ToggleDetail(null);
             }
@@ -3064,7 +3125,7 @@ namespace UsageMonitor
         {
             var p = Page("general");
             p.Controls.Add(Head("Position"));
-            p.Controls.Add(Note("Drag the strip along the taskbar to move it. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
+            p.Controls.Add(Note("Drag the strip along the taskbar to move it, including onto another screen's taskbar. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
             var back = new HdrButton("Reset position") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, S(4), 0, S(6)) };
             var backFlash = new System.Windows.Forms.Timer { Interval = 1600 };
             backFlash.Tick += (s, e) => { backFlash.Stop(); back.Text = "Reset position"; back.Invalidate(); };
@@ -3075,6 +3136,15 @@ namespace UsageMonitor
                 back.Text = "Moved back  ✓"; back.Invalidate(); backFlash.Stop(); backFlash.Start();
             };
             p.Controls.Add(back);
+            var other = new HdrButton("Other screen") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, 0, 0, S(4)) };
+            var otherLbl = Note("");
+            other.Click += (s, e) =>
+            {
+                bool ok = bar.MoveScreen();
+                if (ok) { w.ScreenName = Program.Cfg.ScreenName; w.OffsetX = Program.Cfg.OffsetX; Changed(); }
+                otherLbl.Text = ok ? "" : BarForm.NoOtherTaskbar;
+            };
+            p.Controls.Add(other); p.Controls.Add(otherLbl);
 
             p.Controls.Add(Head("Memory"));
             p.Controls.Add(Note("Clears Windows' standby cache and trims every app's memory, like RAMMap's \u201cEmpty Standby List\u201d and \u201cEmpty Working Sets\u201d. Windows asks for admin permission each time. Apps can feel a little slower for a moment while they reload what they need."));
