@@ -35,14 +35,22 @@ namespace UsageMonitor
         public static string SnapshotDir;
         public const string AppName = "Usage Monitor";
 
+        public static EventWaitHandle ShowRequest;
+
         [STAThread]
         static void Main(string[] args)
         {
+            // Claude Code session logs can sit deeper than MAX_PATH (260); allow \\?\ long paths.
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             if (args.Length > 0 && args[0] == "--purge-memory") { Environment.Exit(MemoryTool.Purge()); return; }
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
             var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
-            if (!created) return;
+            // opening the app again (say from a pinned taskbar icon) shows the running one's panel
+            var show = new EventWaitHandle(false, EventResetMode.AutoReset, SnapshotDir != null ? "UsageMonitor_SnapShow" : "UsageMonitor_Show");
+            if (!created) { Native.AllowSetForegroundWindow(-1); show.Set(); return; }
+            ShowRequest = show;
             try { Native.SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
@@ -65,6 +73,7 @@ namespace UsageMonitor
         // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
+            new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan (%)"}, new[]{"boardfan","CPU / case fans (%)"},
             new[]{"net","Network  ↓ / ↑"},
             new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
@@ -77,12 +86,23 @@ namespace UsageMonitor
             new[]{"rings","Rings","Small circular gauges"},
             new[]{"dots","Dots","Five-dot meters"},
             new[]{"cards","Cards","Each group on its own soft tile"},
-            new[]{"minimal","Minimal","Numbers only, nothing else"} };
+            new[]{"minimal","Minimal","Numbers only, nothing else"},
+            new[]{"neon","Neon","Glowing light bars, like a night city"},
+            new[]{"terminal","Terminal","Text-mode bars in green monospace"},
+            new[]{"spark","Sparklines","Tiny live graphs of the last minute"},
+            new[]{"dial","Dials","Half-circle speedometers with a needle"},
+            new[]{"eq","Equalizer","Rising bars that warm up as they fill"},
+            new[]{"glass","Glass","Frosted capsules with glossy bars"},
+            new[]{"badges","Badges","Each number on a chip tinted by load"},
+            new[]{"spectrum","Spectrum","Live graphs and scales, blue to red"},
+            new[]{"lcd","LCD","Amber calculator screen with ghost digits"},
+            new[]{"underline","Underline","Big numbers, live graphs, level lines"} };
 
-        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
+        public string ScreenName = "";          // empty = the main screen
         public bool Pill = false;
         public bool ClaudePlan = false, CodexPlan = false, GeminiPlan = false, ClaudeLocal = true;
         public bool Group = true;
@@ -121,21 +141,21 @@ namespace UsageMonitor
         {
             return new[] {
                 "bar=" + string.Join(",", Bar), "order=" + string.Join(",", FullOrder()),
-                "interval=" + Interval, "offsetx=" + OffsetX, "pill=" + B(Pill),
+                "interval=" + Interval, "offsetx=" + OffsetX, "screen=" + ScreenName, "pill=" + B(Pill),
                 "claudeplan=" + B(ClaudePlan), "codexplan=" + B(CodexPlan), "geminiplan=" + B(GeminiPlan), "claudelocal=" + B(ClaudeLocal),
                 "group=" + B(Group), "hidefullscreen=" + B(HideFullscreen),
                 "design=" + Design, "colormode=" + ColorMode, "textsize=" + TextSize, "sysgauges=" + B(SysGauges),
                 "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs,
                 "gaugepct=" + GaugePct, "gappct=" + GapPct, "linepct=" + LinePct,
                 "cardh=" + CardH, "cardpad=" + CardPad, "cardradius=" + CardRadius, "cardalpha=" + CardAlpha, "cardborder=" + B(CardBorder),
-                "ver=2" };
+                "ver=3" };
         }
         static string B(bool b) { return b ? "1" : "0"; }
 
         public static Settings FromLines(IEnumerable<string> lines)
         {
             var s = new Settings();
-            bool sawVer = false;
+            int ver = 1;
             foreach (var line in lines)
             {
                 int i = line.IndexOf('='); if (i < 1) continue;
@@ -147,6 +167,7 @@ namespace UsageMonitor
                     case "bar": s.Bar = list(); break;
                     case "order": s.Order = list(); break;
                     case "interval": int.TryParse(v, out s.Interval); break;
+                    case "screen": s.ScreenName = v; break;
                     case "offsetx": int.TryParse(v, out s.OffsetX); break;
                     case "pill": s.Pill = b; break;
                     case "claudeplan": s.ClaudePlan = b; break;
@@ -171,16 +192,27 @@ namespace UsageMonitor
                     case "cardradius": int.TryParse(v, out s.CardRadius); break;
                     case "cardalpha": int.TryParse(v, out s.CardAlpha); break;
                     case "cardborder": s.CardBorder = b; break;
-                    case "ver": sawVer = true; break;
+                    case "ver": int.TryParse(v, out ver); break;
                 }
             }
-            if (!sawVer)
+            if (ver < 2)
             {
                 // version 2 added session power stats; put them right after "power" for people upgrading
                 foreach (var lst in new[] { s.Bar, s.Order })
                 {
                     int i = lst.IndexOf("power");
                     if (i >= 0 && !lst.Contains("pavg")) { lst.Insert(i + 1, "session"); lst.Insert(i + 1, "pavg"); }
+                }
+            }
+            if (ver < 3)
+            {
+                // version 3 added temperatures and fans; switch them on, next to GPU / CPU
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    if (lst.Count == 0 || lst.Contains("cputemp")) continue;
+                    // a hidden GPU item may sit at the far end, where the strip drops items first
+                    int i = lst.IndexOf(s.Bar.Contains("gpu") ? "gpu" : "cpu");
+                    lst.InsertRange(i + 1, new[] { "cputemp", "gputemp", "gpufan", "boardfan" });
                 }
             }
             s.GaugePct = Math.Max(40, Math.Min(250, s.GaugePct)); s.GapPct = Math.Max(30, Math.Min(250, s.GapPct)); s.LinePct = Math.Max(80, Math.Min(140, s.LinePct));
@@ -263,7 +295,12 @@ namespace UsageMonitor
             if (double.IsNaN(v)) return normal;
             return v >= hot ? Red : v >= warn ? Amber : normal;
         }
-        public static Color Alpha(Color c, int a) { return Color.FromArgb(a, c.R, c.G, c.B); }
+        public static Color Alpha(Color c, int a) { return Color.FromArgb(Math.Max(0, Math.Min(255, a)), c.R, c.G, c.B); }
+        public static Color Mix(Color a, Color b, double t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
         // one colour per metric, shared by the taskbar strip and the panel
         public static Color M(string id, bool dark)
         {
@@ -292,6 +329,7 @@ namespace UsageMonitor
             if (double.IsNaN(v) || double.IsInfinity(v)) return "—";
             return v.ToString("F" + dec, CultureInfo.InvariantCulture);
         }
+        public static bool Has(double v) { return !double.IsNaN(v); }
         public static string Pct(double v) { return double.IsNaN(v) ? "—" : v.ToString("F0", CultureInfo.InvariantCulture) + "%"; }
         public static string Rate(double bps)
         {
@@ -335,6 +373,7 @@ namespace UsageMonitor
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
@@ -407,11 +446,121 @@ namespace UsageMonitor
         }
     }
 
+    // ------------------------------------------------------------------ GPU temperature and fan
+    // Asks the display driver, as Task Manager does. Needs no admin rights or extra library.
+    static class GpuSensor
+    {
+        [StructLayout(LayoutKind.Sequential)] struct AdapterInfo { public uint Handle; public uint LuidLow; public int LuidHigh; public uint Sources; public int PresentRegions; }
+        [StructLayout(LayoutKind.Sequential)] struct EnumAdapters { public uint Count; public IntPtr Adapters; }
+        [StructLayout(LayoutKind.Sequential)] struct Query { public uint Handle; public int Type; public IntPtr Data; public uint Size; }
+        [StructLayout(LayoutKind.Sequential)] struct PerfData { public uint PhysicalAdapter; public ulong MemFreq, MaxMemFreq, MaxMemFreqOC, MemBandwidth, PcieBandwidth; public uint FanRpm, Power, TempDeciC; public byte PowerStateOverride; }
+        [DllImport("gdi32.dll")] static extern int D3DKMTEnumAdapters2(ref EnumAdapters e);
+        [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref Query q);
+        [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref uint handle);
+        const int AdapterPerfData = 62, MaxAdapters = 16;
+
+        // Hottest adapter that reports a temperature; both values stay NaN when none does.
+        public static void Read(out double tempC)
+        {
+            tempC = double.NaN;
+            int step = Marshal.SizeOf(typeof(AdapterInfo)), size = Marshal.SizeOf(typeof(PerfData));
+            var list = Marshal.AllocHGlobal(step * MaxAdapters);
+            var data = Marshal.AllocHGlobal(size);
+            try
+            {
+                var e = new EnumAdapters { Count = MaxAdapters, Adapters = list };
+                if (D3DKMTEnumAdapters2(ref e) != 0) return;
+                for (int i = 0; i < e.Count; i++)
+                {
+                    var a = (AdapterInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * step), typeof(AdapterInfo));
+                    Marshal.StructureToPtr(new PerfData(), data, false);
+                    var q = new Query { Handle = a.Handle, Type = AdapterPerfData, Data = data, Size = (uint)size };
+                    if (D3DKMTQueryAdapterInfo(ref q) == 0)
+                    {
+                        var p = (PerfData)Marshal.PtrToStructure(data, typeof(PerfData));
+                        double t = p.TempDeciC / 10.0;
+                        if (t > 0 && t < 150 && (double.IsNaN(tempC) || t > tempC)) tempC = t;
+                    }
+                    D3DKMTCloseAdapter(ref a.Handle);
+                }
+            }
+            finally { Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(data); }
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU fan, percent
+    // Windows only reports the GPU fan in RPM; AMD's driver library (installed with the driver) also has percent.
+    static class AmdFan
+    {
+        delegate IntPtr Alloc(int size);
+        static readonly Alloc alloc = size => Marshal.AllocCoTaskMem(size);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Main_Control_Create(Alloc a, int connectedOnly, out IntPtr context);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Adapter_NumberOfAdapters_Get(IntPtr context, out int count);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_New_QueryPMLogData_Get(IntPtr context, int adapter, IntPtr data);
+        const int FanPercentage = 15, Size = 4 + 256 * 8;    // int size, then 256 { int supported; int value; }
+        static IntPtr context, data;
+        static int adapter = -1;
+        static bool unavailable;
+
+        public static double Percent()
+        {
+            if (unavailable) return double.NaN;
+            try
+            {
+                if (data == IntPtr.Zero)
+                {
+                    int count;
+                    if (ADL2_Main_Control_Create(alloc, 1, out context) != 0 || ADL2_Adapter_NumberOfAdapters_Get(context, out count) != 0) { unavailable = true; return double.NaN; }
+                    data = Marshal.AllocHGlobal(Size);
+                    for (int i = 0; i < count && adapter < 0; i++) if (!double.IsNaN(Query(i))) adapter = i;
+                }
+                return adapter < 0 ? double.NaN : Query(adapter);
+            }
+            catch (DllNotFoundException) { unavailable = true; }       // not an AMD GPU
+            catch (EntryPointNotFoundException) { unavailable = true; } // driver too old
+            return double.NaN;
+        }
+
+        static double Query(int index)
+        {
+            for (int k = 0; k < Size; k += 4) Marshal.WriteInt32(data, k, 0);
+            if (ADL2_New_QueryPMLogData_Get(context, index, data) != 0 || Marshal.ReadInt32(data, 4 + FanPercentage * 8) == 0) return double.NaN;
+            return Marshal.ReadInt32(data, 8 + FanPercentage * 8);
+        }
+    }
+
+    // ------------------------------------------------------------------ CPU temperature and board fans
+    // Written by the optional elevated helper (install-sensors.ps1); nothing here needs admin.
+    static class BoardSensor
+    {
+        static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"UsageMonitorSensor\sensors.txt");
+
+        // both stay NaN when the helper isn't installed or has stopped.
+        public static void Read(out double cpuTemp, out double fanPct)
+        {
+            cpuTemp = fanPct = double.NaN;
+            var info = new FileInfo(File_);
+            if (!info.Exists || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 15) return;
+            using (var r = new StreamReader(new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                for (string line = r.ReadLine(); line != null; line = r.ReadLine())
+                {
+                    int eq = line.IndexOf('='); double v;
+                    if (eq < 1 || !double.TryParse(line.Substring(eq + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) continue;
+                    string key = line.Substring(0, eq);
+                    if (key == "cpuTemp") cpuTemp = v; else if (key == "fanPct") fanPct = v;
+                }
+        }
+    }
+
     // ------------------------------------------------------------------ system sampler
     class Sampler
     {
         public readonly object Lock = new object();
         public double Cpu = double.NaN, Ram = double.NaN, RamUsed, RamTotal, Gpu = double.NaN, Disk = double.NaN, DiskR, DiskW, Down, Up;
+        public double GpuTemp = double.NaN, GpuFan = double.NaN, CpuTemp = double.NaN;
+        public double BoardFan = double.NaN;
+        public Stat sGpuTemp = new Stat(), sGpuFan = new Stat(), sCpuTemp = new Stat();
+        public Ring hGpuTemp = new Ring(300), hGpuFan = new Ring(300), hCpuTemp = new Ring(300);
         public bool HasBattery, OnAC, Charging;
         public double RateW = double.NaN, Volt = double.NaN, RemainWh = double.NaN, FullWh = double.NaN, DesignWh = double.NaN, Level = double.NaN;
         public Stat sRate = new Stat(), sVolt = new Stat(), sRemain = new Stat(), sLevel = new Stat(), sCpu = new Stat(), sGpu = new Stat(), sRam = new Stat(), sDown = new Stat(), sUp = new Stat();
@@ -441,7 +590,7 @@ namespace UsageMonitor
         {
             lock (Lock)
             {
-                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp }) s.Reset();
+                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp, sGpuTemp, sGpuFan, sCpuTemp }) s.Reset();
                 ResetAt = DateTime.Now; DrawnWh = ChargedWh = 0; hPow.Clear();
             }
         }
@@ -625,6 +774,12 @@ namespace UsageMonitor
             double up = (lastTx >= 0 && dt > 0) ? Math.Max(0, (tx - lastTx) / dt) : 0;
             lastRx = rx; lastTx = tx;
 
+            double gpuTemp = double.NaN, gpuFan = double.NaN;
+            try { GpuSensor.Read(out gpuTemp); } catch { }
+            try { gpuFan = AmdFan.Percent(); } catch { }
+            double cpuTemp = double.NaN, boardFan = double.NaN;
+            try { BoardSensor.Read(out cpuTemp, out boardFan); } catch { }
+
             // battery (same WMI source HWiNFO uses)
             bool has = false, online = false, charging = false;
             double cr = 0, dis = 0, volt = 0, rem = 0; int nb = 0;
@@ -662,6 +817,10 @@ namespace UsageMonitor
                     if (dt > 0) { if (RateW < 0) { DrawnWh += -RateW * dt / 3600; DrawnAll += -RateW * dt / 3600; } else { ChargedWh += RateW * dt / 3600; ChargedAll += RateW * dt / 3600; } }
                     hPow.Add(-RateW);
                 }
+                GpuTemp = gpuTemp; GpuFan = gpuFan;
+                CpuTemp = cpuTemp; BoardFan = boardFan;
+                sCpuTemp.Add(CpuTemp, dt); hCpuTemp.Add(CpuTemp);
+                sGpuTemp.Add(GpuTemp, dt); sGpuFan.Add(GpuFan, dt); hGpuTemp.Add(GpuTemp); hGpuFan.Add(GpuFan);
                 hCpu.Add(Cpu); hRam.Add(Ram); hGpu.Add(Gpu); hDisk.Add(Disk); hDown.Add(Down); hUp.Add(Up);
             }
         }
@@ -1204,6 +1363,7 @@ namespace UsageMonitor
         {
             string dir = Path.Combine(Home, ".claude", "projects");
             if (!Directory.Exists(dir)) { lock (Lock) LocalStatus = "No Claude Code history on this PC."; return; }
+            if (!dir.StartsWith(@"\\")) dir = @"\\?\" + dir;   // session folders can exceed MAX_PATH
             var now = DateTime.Now;
             var cutoff = now.Date < now.AddHours(-5) ? now.Date : now.AddHours(-5);
             foreach (var f in Directory.EnumerateFiles(dir, "*.jsonl", SearchOption.AllDirectories))
@@ -1290,9 +1450,8 @@ namespace UsageMonitor
         {
             using (var p = Round(r, rad)) using (var b = new SolidBrush(c)) g.FillPath(b, p);
         }
-        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        static List<PointF> SparkPoints(RectangleF r, double[] v, double scale)
         {
-            if (v == null || v.Length < 2) return;
             double max = scale > 0 ? scale : Math.Max(1, v.Max() * 1.15);
             var pts = new List<PointF>();
             float step = r.Width / (Math.Max(v.Length, 60) - 1);
@@ -1302,10 +1461,34 @@ namespace UsageMonitor
                 double f = Math.Max(0, Math.Min(1, v[i] / max));
                 pts.Add(new PointF(x0 + i * step, (float)(r.Bottom - f * r.Height)));
             }
+            return pts;
+        }
+        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
             var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
             var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2), T.Alpha(c, 110), T.Alpha(c, 0), 90f)) g.FillPolygon(b, area.ToArray());
             using (var p = new Pen(c, Math.Max(1f, Program.S(1.4f)))) g.DrawLines(p, pts.ToArray());
+            g.SmoothingMode = old;
+        }
+        // a sparkline coloured by height: cols[0] at the bottom of the box, the last colour at the top
+        public static void SparkGrad(Graphics g, RectangleF r, double[] v, double scale, Color[] cols, float[] pos)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
+            var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
+            var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2);
+            // angle 270: the first colour sits at the bottom, the last at the top
+            using (var b = new LinearGradientBrush(box, Color.Black, Color.White, 270f))
+            {
+                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 75)).ToArray(), Positions = pos };
+                g.FillPolygon(b, area.ToArray());
+                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                using (var p = new Pen(b, Math.Max(1f, Program.S(1.5f))) { LineJoin = LineJoin.Round }) g.DrawLines(p, pts.ToArray());
+            }
             g.SmoothingMode = old;
         }
         public static void Text(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1348,27 +1531,57 @@ namespace UsageMonitor
     // ------------------------------------------------------------------ taskbar strip
     static class TaskbarProbe
     {
-        public static volatile int IconsRight = -1;
+        public const int Unknown = int.MinValue;   // screens left of the main one have negative x
+        public static volatile int IconsRight = Unknown, TrayLeft = Unknown;
+        static IntPtr target;
+        static readonly AutoResetEvent wake = new AutoResetEvent(false);
+
+        // the taskbar on that screen, or the main one if the screen is gone or has none
+        public static IntPtr On(string screen)
+        {
+            if (!string.IsNullOrEmpty(screen) && screen != Screen.PrimaryScreen.DeviceName)
+                for (IntPtr h = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_SecondaryTrayWnd", null); h != IntPtr.Zero; h = Native.FindWindowEx(IntPtr.Zero, h, "Shell_SecondaryTrayWnd", null))
+                    if (Screen.FromHandle(h).DeviceName == screen) return h;
+            return Native.FindWindow("Shell_TrayWnd", null);
+        }
+
+        // screens that have a taskbar, left to right
+        public static List<string> Screens()
+        {
+            var main = Native.FindWindow("Shell_TrayWnd", null);
+            return Screen.AllScreens.OrderBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top)
+                .Where(s => s.Primary || On(s.DeviceName) != main).Select(s => s.DeviceName).ToList();
+        }
+
+        public static void Watch(IntPtr taskbar)
+        {
+            if (taskbar == target) return;
+            target = taskbar; IconsRight = TrayLeft = Unknown; wake.Set();
+        }
+
         public static void Start()
         {
-            var th = new Thread(() => { while (true) { try { Probe(); } catch { } Thread.Sleep(6000); } }) { IsBackground = true, Name = "probe" };
+            var th = new Thread(() => { while (true) { try { Probe(); } catch { } wake.WaitOne(6000); } }) { IsBackground = true, Name = "probe" };
             th.SetApartmentState(ApartmentState.MTA); th.Start();
         }
         static void Probe()
         {
-            IntPtr tray = Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
+            IntPtr tray = target != IntPtr.Zero ? target : Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
             var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
             var all = root.FindAll(System.Windows.Automation.TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
-            double right = -1;
+            int right = Unknown, left = int.MaxValue;
             foreach (System.Windows.Automation.AutomationElement e in all)
             {
                 var c = e.Current; string cls = c.ClassName ?? "", id = c.AutomationId ?? "";
                 bool icon = cls.Contains("TaskListButton") || id == "StartButton" || id == "SearchButton" || id == "TaskViewButton" || id == "WidgetsButton" || id == "CopilotButton";
-                if (!icon) continue;
+                bool clock = id == "SystemTrayIcon";
+                if (!icon && !clock) continue;
                 var r = c.BoundingRectangle; if (r.IsEmpty || r.Width <= 0) continue;
-                right = Math.Max(right, r.Right);
+                if (icon) right = Math.Max(right, (int)r.Right);
+                else left = Math.Min(left, (int)r.Left);
             }
-            IconsRight = (int)right;
+            if (target != IntPtr.Zero && tray != target) return;
+            IconsRight = right; TrayLeft = left == int.MaxValue ? Unknown : left;
         }
     }
 
@@ -1393,10 +1606,25 @@ namespace UsageMonitor
             menu = new ContextMenuStrip();
             menu.Items.Add("Show details", null, (s, e) => ToggleDetail(true));
             menu.Items.Add("Reset power / stats", null, (s, e) => Program.Sys.Reset());
+            // quick design switcher, right on the strip's menu
+            var designs = new ToolStripMenuItem("Design");
+            foreach (var dz in Settings.Designs)
+            {
+                string id = dz[0];
+                var it = new ToolStripMenuItem(dz[1]) { Tag = id, ToolTipText = dz[2] };
+                it.Click += (s, e) => { Program.Cfg.Design = id; Program.Cfg.Save(); Tick(); };
+                designs.DropDownItems.Add(it);
+            }
+            designs.DropDownOpening += (s, e) => { foreach (ToolStripMenuItem it in designs.DropDownItems) it.Checked = (string)it.Tag == Program.Cfg.Design; };
+            menu.Items.Add(designs);
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
             menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
                 MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
             menu.Items.Add("Put back next to the tray", null, (s, e) => { Program.Cfg.OffsetX = -1; Program.Cfg.Save(); Tick(); });
+            menu.Items.Add("Move to the other screen", null, (s, e) =>
+            {
+                if (!MoveScreen()) tray.ShowBalloonTip(6000, Program.AppName, NoOtherTaskbar, ToolTipIcon.Info);
+            });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
             tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = Program.AppName, Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
@@ -1418,7 +1646,30 @@ namespace UsageMonitor
             get { var cp = base.CreateParams; cp.ExStyle |= 0x80 /*toolwindow*/ | 0x08000000 /*noactivate*/ | 0x8 /*topmost*/ | 0x80000 /*layered*/; return cp; }
         }
         protected override bool ShowWithoutActivation { get { return true; } }
-        protected override void OnLoad(EventArgs e) { base.OnLoad(e); timer.Start(); Tick(); }
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e); timer.Start(); Tick();
+            var ui = SynchronizationContext.Current;
+            ThreadPool.RegisterWaitForSingleObject(Program.ShowRequest, (state, timedOut) => ui.Post(_ => ToggleDetail(true), null), null, -1, false);
+        }
+        public const string NoOtherTaskbar = "No other screen has a taskbar. In Windows Settings > Personalisation > Taskbar > Taskbar behaviours, turn on \"Show my taskbar on all displays\".";
+
+        // next screen with a taskbar, next to its clock
+        public bool MoveScreen()
+        {
+            var screens = TaskbarProbe.Screens();
+            if (screens.Count < 2) return false;
+            string cur = screens.Contains(Program.Cfg.ScreenName) ? Program.Cfg.ScreenName : Screen.PrimaryScreen.DeviceName;
+            SetScreen(screens[(screens.IndexOf(cur) + 1) % screens.Count], -1);
+            return true;
+        }
+
+        void SetScreen(string screen, int offsetX)
+        {
+            Program.Cfg.ScreenName = screen == Screen.PrimaryScreen.DeviceName ? "" : screen;
+            Program.Cfg.OffsetX = offsetX; Program.Cfg.Save(); Tick();
+        }
+
         public void ApplySettings() { timer.Interval = Program.Cfg.Interval; Tick(); }
 
         void Tick()
@@ -1484,19 +1735,51 @@ namespace UsageMonitor
         static Settings C { get { return Program.Cfg; } }
 
         bool tight;          // shrunk to fit
-        string gauge, deco;  // from the design: gauge = segments|pills|rings|dots|none, deco = divider|cards|space
+        // from the design: gauge = segments|pills|rings|dots|neon|ascii|spark|dial|eq|glass|badge|spectrum|lcd|underline|none,
+        // deco = divider|cards|glass|lcd|space
+        string gauge, deco, dz;
+        bool themed;         // terminal and LCD use one colour of their own for everything
+        Font fLab, fVal;     // label and value fonts (same as fText except in a few designs)
+        string fontKey;
+        float asciiW, rowH;
 
-        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
+        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; public double[] Hist; public double HistMax; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public double BoardFan, CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt;
+                     public double[] HCpu, HRam, HGpu, HDisk, HDown, HUp, HCpuT, HGpuT, HGpuF; }
 
         void Fonts()
         {
             float sz = C.TextSize == "small" ? 8.25f : C.TextSize == "large" ? 10f : 9f;
-            if (fText != null && Math.Abs(fText.SizeInPoints - sz) < 0.01f) return;
-            fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
+            string d = C.Design, key = sz.ToString(CultureInfo.InvariantCulture) + "|" + d;
+            if (fText != null && key == fontKey) return;
+            fontKey = key;
+            if (d == "terminal") fText = Pick(sz, "Cascadia Mono", "Consolas");
+            else if (d == "lcd") fText = new Font(Pick(sz, "Consolas", "Cascadia Mono"), FontStyle.Bold);
+            else fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
             fGlyph = new Font("Segoe UI Symbol", sz + 1f);
+            fLab = d == "underline" ? Pick(sz - 1.25f, "Segoe UI Variable Small", "Segoe UI") : fText;
+            fVal = d == "underline" ? Pick(sz + 1.75f, "Segoe UI Semibold", "Segoe UI") : fText;
+        }
+
+        // the single colour of the terminal and LCD designs
+        Color Theme { get { return dz == "lcd" ? T.C(0xffb43c) : T.BarDark ? T.C(0x4ff07a) : T.C(0x127a30); } }
+        Color LblFor(Row r) { return themed ? T.Alpha(Theme, 150) : r.LabelColor == Color.Empty ? Lbl : r.LabelColor; }
+        Color ValFor(Row r)
+        {
+            if (r.ValColor != Color.Empty) return r.ValColor;
+            if (themed) return Theme;
+            if (dz == "neon" && r.Accent != Color.Empty && C.ColorMode != "mono") return T.BarDark ? T.Mix(r.Accent, Color.White, 0.45) : r.Accent;
+            return Val;
+        }
+        static double Clamp01(double f) { return double.IsNaN(f) ? 0 : Math.Max(0, Math.Min(1, f)); }
+        // a row's own colour, or green / amber / red by level when it has none (temperatures, fans)
+        Color LevelCol(Row r)
+        {
+            if (r.Accent != Color.Empty || C.ColorMode != "brand" || themed) return FillFor(r);
+            double u = Clamp01(double.IsNaN(r.Used) ? r.Frac : r.Used);
+            return u >= 0.85 ? T.Red : u >= 0.6 ? T.Amber : T.Green;
         }
 
         void Txt2(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1514,12 +1797,20 @@ namespace UsageMonitor
                 case "pills": return S((tight ? 34 : 48) * GK);
                 case "dots": return 5 * S(6) + 4 * S(3 * GK);
                 case "rings": return S(13);
+                case "neon": return S((tight ? 32 : 44) * GK);
+                case "ascii": return asciiW;
+                case "spark": case "underline": return S((tight ? 30 : 42) * GK);
+                case "dial": return S(20);
+                case "eq": { float bw = Math.Max(2f, S(3 * GK)); return 6 * bw + 5 * S(1.5f); }
+                case "glass": case "spectrum": return S((tight ? 34 : 48) * GK);
+                case "lcd": { float sw = Math.Max(2f, S(2.5f * GK)); return 10 * sw + 9 * S(1); }
             }
-            return 0;
+            return 0;   // none, badge and underline sit on the value itself
         }
 
         Color FillFor(Row r)
         {
+            if (themed && C.ColorMode != "heat") return Theme;
             if (C.ColorMode == "mono") return Val;
             if (C.ColorMode == "heat")
             {
@@ -1582,6 +1873,197 @@ namespace UsageMonitor
                                 g.DrawArc(p, rc, -90, (float)(f * 360));
                         break;
                     }
+                case "neon":
+                    {
+                        // a bright core with a soft halo and a hot tip
+                        float w = GaugeW(), h = Math.Max(2f, S(3));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, T.Alpha(fill, 45));
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        for (int k = 3; k >= 1; k--)
+                        {
+                            var gr = RectangleF.Inflate(fr, k * S(1.1f), k * S(1.1f));
+                            Draw.FillRound(g, gr, gr.Height / 2, T.Alpha(fill, T.BarDark ? 26 : 18));
+                        }
+                        Draw.FillRound(g, fr, h / 2, T.BarDark ? T.Mix(fill, Color.White, 0.3) : fill);
+                        float tip = S(2.4f);
+                        using (var b = new SolidBrush(T.BarDark ? T.Mix(fill, Color.White, 0.75) : fill)) g.FillEllipse(b, fr.Right - tip, cy - tip, tip * 2, tip * 2);
+                        break;
+                    }
+                case "ascii":
+                    {
+                        // [█████░░░] in the terminal font
+                        int n = 8, lit = (int)Math.Round(f * n);
+                        string a = new string('█', lit), b = new string('█', n - lit);   // the empty part is the same block, dimmed
+                        float th = H(g, fText), ty = cy - th / 2, bx = x;
+                        Color br = T.Alpha(fill, 120);
+                        Txt2(g, "[", fText, br, bx, ty); bx += M(g, "[", fText);
+                        if (lit > 0) { Txt2(g, a, fText, fill, bx, ty); bx += M(g, a, fText); }
+                        if (n - lit > 0) { Txt2(g, b, fText, T.Alpha(fill, 42), bx, ty); bx += M(g, b, fText); }
+                        Txt2(g, "]", fText, br, bx, ty);
+                        break;
+                    }
+                case "spark":
+                    {
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var rc = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, rc.X, rc.Bottom, rc.Right, rc.Bottom);
+                        if (r.Hist != null && r.Hist.Length >= 2) Draw.Spark(g, rc, r.Hist, r.HistMax, LevelCol(r));
+                        else
+                        {
+                            // no history (AI limits): a thin level line instead
+                            float h = Math.Max(2f, S(2.5f));
+                            var lr = new RectangleF(x, cy - h / 2, w, h);
+                            Draw.FillRound(g, lr, h / 2, Track);
+                            if (f > 0) Draw.FillRound(g, new RectangleF(x, lr.Y, Math.Max(h, (float)(w * f)), h), h / 2, fill);
+                        }
+                        break;
+                    }
+                case "dial":
+                    {
+                        float w = S(20), th = Math.Max(1.5f, S(2.2f)), rad = w / 2 - th / 2;
+                        float ccx = x + w / 2, ccy = cy + rad * 0.45f;
+                        var arc = new RectangleF(ccx - rad, ccy - rad, rad * 2, rad * 2);
+                        using (var p = new Pen(Track, th)) g.DrawArc(p, arc, 180, 180);
+                        if (f > 0.005)
+                            using (var p = new Pen(fill, th) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawArc(p, arc, 180, (float)(f * 180));
+                        double ang = Math.PI * (1 + f);
+                        float nl = rad * 0.8f;
+                        using (var p = new Pen(Val, Math.Max(1f, S(1.3f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                            g.DrawLine(p, ccx, ccy, ccx + (float)Math.Cos(ang) * nl, ccy + (float)Math.Sin(ang) * nl);
+                        float hub = S(1.8f);
+                        using (var b = new SolidBrush(Val)) g.FillEllipse(b, ccx - hub, ccy - hub, hub * 2, hub * 2);
+                        break;
+                    }
+                case "eq":
+                    {
+                        // six bars of rising height; the higher ones run warmer
+                        int n = 6; float bw = Math.Max(2f, S(3 * GK)), gp = S(1.5f), mh = S(12), bottom = cy + mh / 2;
+                        double filled = f * n;
+                        bool mono = C.ColorMode == "mono";
+                        for (int i = 0; i < n; i++)
+                        {
+                            float bh = mh * (0.35f + 0.65f * i / (n - 1));
+                            var rc = new RectangleF(x + i * (bw + gp), bottom - bh, bw, bh);
+                            double t = i / (double)(n - 1);
+                            Color c = mono ? Val : themed && C.ColorMode != "heat" ? Theme
+                                    : t < 0.6 ? T.Mix(fill, T.Amber, t / 0.6) : T.Mix(T.Amber, T.Red, (t - 0.6) / 0.4);
+                            double part = filled - i;
+                            Draw.FillRound(g, rc, S(1), part >= 0.5 ? c : part > 0.1 ? T.Alpha(c, 130) : Track);
+                        }
+                        break;
+                    }
+                case "glass":
+                    {
+                        float w = GaugeW(), h = S(6);
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, Track);
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        using (var b = new LinearGradientBrush(new RectangleF(fr.X, fr.Y - 1, fr.Width, fr.Height + 2), T.Mix(fill, Color.White, 0.5), fill, 90f))
+                        using (var p = Draw.Round(fr, h / 2)) g.FillPath(b, p);
+                        if (fr.Width > h)
+                            using (var p = new Pen(Color.FromArgb(120, 255, 255, 255), 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawLine(p, fr.X + h / 2, fr.Y + S(1.3f), fr.Right - h / 2, fr.Y + S(1.3f));
+                        break;
+                    }
+                case "spectrum":
+                    {
+                        // full cool-to-hot scale, dim beyond the level, with a marker at the level
+                        float w = GaugeW(), h = Math.Max(3f, S(4));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        bool mono = C.ColorMode == "mono";
+                        Color[] cols = mono ? new[] { T.Alpha(Val, 70), T.Alpha(Val, 140), T.Alpha(Val, 200), Val }
+                                            : new[] { T.C(0x3fa9ff), T.C(0x4fd88a), T.C(0xffc23d), T.C(0xff5252) };
+                        float[] pos = { 0f, 0.45f, 0.75f, 1f };
+                        if (r.Hist != null)
+                        {
+                            // a live graph on the same cool-to-hot scale: low stretches blue, peaks run red
+                            float sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                            var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                            using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                            Draw.SparkGrad(g, sr, r.Hist, r.HistMax, cols, pos);
+                            break;
+                        }
+                        using (var path = Draw.Round(rc, h / 2))
+                        {
+                            using (var b = new LinearGradientBrush(new RectangleF(rc.X - 1, rc.Y, rc.Width + 2, rc.Height), Color.Black, Color.White, 0f))
+                            {
+                                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 70)).ToArray(), Positions = pos };
+                                g.FillPath(b, path);
+                                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                                var st = g.Save();
+                                g.SetClip(new RectangleF(rc.X, rc.Y - 1, (float)(w * f), rc.Height + 2));
+                                g.FillPath(b, path);
+                                g.Restore(st);
+                            }
+                        }
+                        float mx = x + (float)(w * f), mw = Math.Max(2f, S(2.5f)), mhh = S(11);
+                        var mr = new RectangleF(mx - mw / 2, cy - mhh / 2, mw, mhh);
+                        Draw.FillRound(g, RectangleF.Inflate(mr, 1, 1), mw / 2 + 1, T.BarDark ? Color.FromArgb(150, 0, 0, 0) : Color.FromArgb(120, 255, 255, 255));
+                        Draw.FillRound(g, mr, mw / 2, Val);
+                        break;
+                    }
+                case "underline":
+                    {
+                        // only rows with a history get here: a sparkline next to the big number
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                        if (r.Hist != null) Draw.Spark(g, sr, r.Hist, r.HistMax, LevelCol(r));
+                        break;
+                    }
+                case "lcd":
+                    {
+                        int n = 10; float sw = Math.Max(2f, S(2.5f * GK)), gp = S(1), h = S(8);
+                        int lit = (int)Math.Round(f * n);
+                        for (int i = 0; i < n; i++)
+                            using (var b = new SolidBrush(i < lit ? fill : T.Alpha(fill, 38)))
+                                g.FillRectangle(b, x + i * (sw + gp), cy - h / 2, sw, h);
+                        break;
+                    }
+            }
+        }
+
+        // backing behind each group for the card, glass and LCD designs
+        void PaintPanel(Graphics gg, RectangleF rc)
+        {
+            if (deco == "cards")
+            {
+                float ch = rc.Height * C.CardH / 100f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                float rad = Math.Min(ch / 2f, S(C.CardRadius));
+                int a = (int)Math.Round(C.CardAlpha * 2.55);
+                Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
+                if (C.CardBorder)
+                    using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
+            }
+            else if (deco == "glass")
+            {
+                float ch = rc.Height * 0.74f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                var gr = new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2);
+                using (var path = Draw.Round(cr, ch / 2))
+                {
+                    Color top = T.BarDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(235, 255, 255, 255);
+                    Color bot = T.BarDark ? Color.FromArgb(12, 255, 255, 255) : Color.FromArgb(150, 255, 255, 255);
+                    using (var b = new LinearGradientBrush(gr, top, bot, 90f)) gg.FillPath(b, path);
+                    Color e1 = T.BarDark ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(255, 255, 255, 255);
+                    Color e2 = T.BarDark ? Color.FromArgb(16, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0);
+                    using (var b = new LinearGradientBrush(gr, e1, e2, 90f)) using (var pen = new Pen(b, 1f)) gg.DrawPath(pen, path);
+                }
+            }
+            else if (deco == "lcd")
+            {
+                float ch = rc.Height * 0.72f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                using (var path = Draw.Round(cr, S(4)))
+                {
+                    using (var b = new LinearGradientBrush(new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2), T.C(0x1f190c), T.C(0x110d05), 90f)) gg.FillPath(b, path);
+                    using (var pen = new Pen(T.C(0x4a3a17), 1f)) gg.DrawPath(pen, path);
+                }
+                using (var pen = new Pen(Color.FromArgb(120, 0, 0, 0), 1f)) gg.DrawLine(pen, cr.X + S(4), cr.Y + 1.5f, cr.Right - S(4), cr.Y + 1.5f);
             }
         }
 
@@ -1593,7 +2075,7 @@ namespace UsageMonitor
         {
             var st = g.Save(); g.SmoothingMode = SmoothingMode.AntiAlias;
             float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, z = r.Width;
-            bool brand = C.ColorMode != "mono";
+            bool brand = C.ColorMode != "mono" && !themed;
             if (id == "claude")
             {
                 // radiating spark: 12 tapered rays of uneven length
@@ -1647,47 +2129,67 @@ namespace UsageMonitor
         // ---- one group -> a measured, paintable chip
         Chip Make(Graphics g, Group grp)
         {
-            bool card = deco == "cards";
-            float pad = card ? S(C.CardPad * (tight ? 0.7f : 1f)) : 0;
+            bool panel = deco == "cards" || deco == "glass" || deco == "lcd";
+            float pad = deco == "cards" ? S(C.CardPad * (tight ? 0.7f : 1f)) : deco == "glass" ? S(tight ? 8 : 12) : deco == "lcd" ? S(tight ? 6 : 8) : 0;
             float glyphW = grp.Glyph != null ? IconSz + S(6) : 0;
-            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fText));
+            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fLab));
             float labGap = labW > 0 ? S(6) : 0;
-            bool gauges = gauge != "none" && grp.Rows.Any(r => r.Gauge);
+            bool gauges = GaugeW() > 0 && grp.Rows.Any(r => r.Gauge);
             float gw = gauges ? GaugeW() + S(6) : 0;
-            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fText), r.Tmpl == null ? 0 : M(g, r.Tmpl, fText)));
-            float w = pad * 2 + glyphW + labW + labGap + gw + valW;
+            float bp = gauge == "badge" ? S(6) : 0;   // room inside a badge
+            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fVal), r.Tmpl == null ? 0 : M(g, r.Tmpl, fVal)));
+            float w = pad * 2 + glyphW + labW + labGap + gw + valW + bp * 2;
             return new Chip
             {
                 W = w,
                 Paint = (gg, rc) =>
                 {
-                    if (card)
-                    {
-                        float ch = rc.Height * C.CardH / 100f;
-                        var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
-                        float rad = Math.Min(ch / 2f, S(C.CardRadius));
-                        int a = (int)Math.Round(C.CardAlpha * 2.55);
-                        Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
-                        if (C.CardBorder)
-                            using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
-                    }
-                    float th = H(gg, fText), lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
+                    if (panel) PaintPanel(gg, rc);
+                    float th = H(gg, fVal), lth = H(gg, fLab);
+                    float lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
                     float top = rc.Y + (rc.Height - lh * grp.Rows.Count) / 2f;
                     float x = rc.X + pad;
+                    rowH = lh;
                     if (grp.Glyph != null)
                     {
-                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), grp.GlyphColor);
+                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), themed ? Theme : grp.GlyphColor);
                         x += glyphW;
                     }
                     for (int i = 0; i < grp.Rows.Count; i++)
                     {
                         var r = grp.Rows[i];
                         float cy = top + lh * i + lh / 2f;
-                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), r.LabelColor == Color.Empty ? Lbl : r.LabelColor);
-                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fText, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, fText) / 2f);
+                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), themed ? Theme : LblFor(r));
+                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fLab, LblFor(r), x, cy - lth / 2f);
                         float vx = x + labW + labGap;
                         if (gauges) { if (r.Gauge) DrawGauge(gg, vx, cy, r); vx += gw; }
-                        Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, cy - th / 2f);
+                        Color vc = ValFor(r);
+                        if (gauge == "badge")
+                        {
+                            // a chip behind the number, stronger as the level rises
+                            float bh = Math.Min(th + S(2), lh - S(1.5f));
+                            var br = new RectangleF(vx, cy - bh / 2f, valW + bp * 2, bh);
+                            Color bc;
+                            if (r.ValColor != Color.Empty) bc = T.Alpha(r.ValColor, T.BarDark ? 120 : 95);
+                            else if (!double.IsNaN(r.Frac)) bc = T.Alpha(LevelCol(r), (int)(45 + 110 * Clamp01(r.Frac)));
+                            else bc = Track;
+                            Draw.FillRound(gg, br, S(4), bc);
+                            vc = Val; vx += bp;
+                        }
+                        if (deco == "lcd")
+                        {
+                            // unlit segments: every digit shows a faint 8 behind it
+                            string ghost = new string(r.Value.Select(ch => char.IsDigit(ch) ? '8' : ch).ToArray());
+                            Txt2(gg, ghost, fVal, T.Alpha(Theme, 30), vx, cy - th / 2f);
+                        }
+                        Txt2(gg, r.Value, fVal, vc, vx, cy - th / 2f);
+                        if (gauge == "underline" && !double.IsNaN(r.Frac))
+                        {
+                            float uh = Math.Max(1.5f, S(1.8f)), uy = cy + th * 0.40f;
+                            Draw.FillRound(gg, new RectangleF(vx, uy, valW, uh), uh / 2, Track);
+                            double ff = Clamp01(r.Frac);
+                            if (ff > 0) Draw.FillRound(gg, new RectangleF(vx, uy, Math.Max(uh, (float)(valW * ff)), uh), uh / 2, LevelCol(r));
+                        }
                     }
                 }
             };
@@ -1696,9 +2198,22 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 30, BoardFan = 45, Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83),
+                                        HCpu = Fake(1, 23, 12), HRam = Fake(2, 61, 2), HGpu = Fake(3, 8, 6), HDisk = Fake(4, 3, 3), HDown = Fake(5, 1.4e6, 9e5), HUp = Fake(6, 86e3, 50e3),
+                                        HCpuT = Fake(7, 52, 6), HGpuT = Fake(8, 41, 3), HGpuF = Fake(9, 30, 4) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            const int n = 60;   // about the last minute
+            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFan = s.BoardFan, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt,
+                                            HCpu = Last(s.hCpu, n), HRam = Last(s.hRam, n), HGpu = Last(s.hGpu, n), HDisk = Last(s.hDisk, n), HDown = Last(s.hDown, n), HUp = Last(s.hUp, n),
+                                            HCpuT = Last(s.hCpuTemp, n), HGpuT = Last(s.hGpuTemp, n), HGpuF = Last(s.hGpuFan, n) };
+        }
+        static double[] Last(Ring r, int n) { var v = r.Values(); return v.Length <= n ? v : v.Skip(v.Length - n).ToArray(); }
+        // wavy sample history for the previews in Settings
+        static double[] Fake(int seed, double mid, double amp)
+        {
+            var v = new double[60];
+            for (int i = 0; i < v.Length; i++) v[i] = Math.Max(0, mid + amp * (0.7 * Math.Sin(i * 0.31 + seed) + 0.4 * Math.Sin(i * 1.13 + seed * 2.1)));
+            return v;
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1743,10 +2258,23 @@ namespace UsageMonitor
         List<Chip> Build(Graphics g, bool compact, bool demo = false)
         {
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            tight = compact; Fonts();
-            string d = C.Design;
-            gauge = d == "minimal" ? "none" : d == "cards" ? "pills" : d;
-            deco = d == "cards" ? "cards" : (d == "segments" || d == "pills" || d == "dots") ? "divider" : "space";
+            tight = compact;
+            string d = C.Design; dz = d;
+            switch (d)
+            {
+                case "minimal": gauge = "none"; deco = "space"; break;
+                case "cards": gauge = "pills"; deco = "cards"; break;
+                case "segments": case "pills": case "dots": gauge = d; deco = "divider"; break;
+                case "terminal": gauge = "ascii"; deco = "divider"; break;
+                case "spark": case "eq": case "spectrum": gauge = d; deco = "divider"; break;
+                case "glass": gauge = "glass"; deco = "glass"; break;
+                case "lcd": gauge = "lcd"; deco = "lcd"; break;
+                case "badges": gauge = "badge"; deco = "space"; break;
+                default: gauge = d; deco = "space"; break;   // rings, neon, dial, underline
+            }
+            themed = d == "terminal" || d == "lcd";
+            Fonts();
+            asciiW = M(g, "[" + new string('█', 8) + "]", fText);
             bool dk = T.BarDark, mono = C.ColorMode == "mono";
             var s = Take(demo);
 
@@ -1765,14 +2293,30 @@ namespace UsageMonitor
                             double hot = id == "ram" ? 92 : 85, warn = id == "ram" ? 80 : 60;
                             single(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%",
                                              Gauge = C.SysGauges, Frac = v / 100, Accent = T.M(id, dk),
-                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
+                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty,
+                                             Hist = id == "cpu" ? s.HCpu : id == "ram" ? s.HRam : id == "gpu" ? s.HGpu : s.HDisk, HistMax = 100 });
                             break;
                         }
+                    case "cputemp": case "gputemp":
+                        {
+                            double v = id == "cputemp" ? s.CpuTemp : s.GpuTemp;
+                            single(new Row { Label = id == "cputemp" ? "CPU" : "GPU", Value = double.IsNaN(v) ? "n/a" : F.Num(v, 0) + " °C", Tmpl = "100 °C",
+                                             ValColor = v >= 85 ? T.Red : v >= 70 ? T.Amber : Color.Empty,
+                                             Frac = v / 100, Hist = double.IsNaN(v) ? null : id == "cputemp" ? s.HCpuT : s.HGpuT, HistMax = 100 });
+                            break;
+                        }
+                    case "gpufan":
+                        single(new Row { Label = "GFAN", Value = F.Has(s.GpuFan) ? F.Pct(s.GpuFan) : "n/a", Tmpl = "100%",
+                                         Frac = s.GpuFan / 100, Hist = F.Has(s.GpuFan) ? s.HGpuF : null, HistMax = 100 });
+                        break;
+                    case "boardfan":
+                        single(new Row { Label = "FAN", Value = F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : "n/a", Tmpl = "100%", Frac = s.BoardFan / 100 });
+                        break;
                     case "net":
                         {
                             var gr = new Group();
-                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk) });
-                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk) });
+                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk), Accent = T.M("down", dk), Hist = s.HDown });
+                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk), Accent = T.M("up", dk), Hist = s.HUp });
                             multi(gr);
                             break;
                         }
@@ -1835,10 +2379,18 @@ namespace UsageMonitor
                 }
             }
             if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); }
+            // sparklines are the point of that design, so every row with a history gets one
+            // (Spectrum and Underline show them too; Underline's AI rows keep just their line under the number)
+            foreach (var gr in groups)
+                foreach (var r in gr.Rows)
+                {
+                    if (gauge == "spark" || gauge == "spectrum") { if (r.Hist != null) r.Gauge = true; }
+                    else if (gauge == "underline") r.Gauge = r.Hist != null;
+                }
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 
-        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : deco == "cards" ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
+        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : (deco == "cards" || deco == "glass" || deco == "lcd") ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
         float Lead { get { return deco == "divider" ? S(12) : S(4); } }
         float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(6); }
 
@@ -1853,7 +2405,7 @@ namespace UsageMonitor
                 else if (!snapshot) g.Clear(Color.FromArgb(1, 0, 0, 0)); // nearly invisible but still clickable
                 if (hover && !snapshot) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
                 if (chips.Count == 0) { Fonts(); Txt2(g, "Usage Monitor", fText, Lbl, S(10), (h - H(g, fText)) / 2); return bmp; }
-                Color div = T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
+                Color div = themed ? T.Alpha(Theme, 80) : T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
                 float x = Lead;
                 using (var pen = new Pen(div, Math.Max(1f, S(1.1f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
@@ -1888,7 +2440,9 @@ namespace UsageMonitor
 
         void Render()
         {
-            Native.RECT tb; IntPtr trayWnd = Native.FindWindow("Shell_TrayWnd", null);
+            // while dragging, follow the mouse from one screen's taskbar to the other
+            Native.RECT tb; IntPtr trayWnd = TaskbarProbe.On(down && moved ? Screen.FromPoint(Cursor.Position).DeviceName : C.ScreenName);
+            TaskbarProbe.Watch(trayWnd);
             int h, x, y; List<Chip> chips;
             using (var mb = new Bitmap(1, 1)) using (var mg = Graphics.FromImage(mb))
             {
@@ -1897,7 +2451,10 @@ namespace UsageMonitor
                 {
                     h = tb.Bottom - tb.Top; y = tb.Top;
                     Native.RECT nr; IntPtr notify = Native.FindWindowEx(trayWnd, IntPtr.Zero, "TrayNotifyWnd", null);
-                    int trayLeft = (notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > tb.Left + (tb.Right - tb.Left) / 2) ? nr.Left : tb.Right - S(330);
+                    // other screens have no tray window, only a clock that the probe finds
+                    int clock = TaskbarProbe.TrayLeft, mid = tb.Left + (tb.Right - tb.Left) / 2;
+                    int trayLeft = notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > mid ? nr.Left
+                                 : clock > mid && clock < tb.Right ? clock : tb.Right - S(notify != IntPtr.Zero ? 330 : 130);
                     int icons = TaskbarProbe.IconsRight;
                     bool dragging = down && moved;
                     // room available: from the icons (or where you dragged it) up to the tray
@@ -1905,7 +2462,7 @@ namespace UsageMonitor
                     if (!dragging)
                     {
                         if (C.OffsetX >= 0) avail = trayLeft - (tb.Left + C.OffsetX) - S(4);
-                        else if (icons > 0 && trayLeft > icons) avail = trayLeft - icons - S(8);
+                        else if (icons != TaskbarProbe.Unknown && trayLeft > icons) avail = trayLeft - icons - S(8);
                     }
                     if (Total(chips) > avail)
                     {
@@ -1926,7 +2483,7 @@ namespace UsageMonitor
                 }
             }
 
-            bool hide = C.HideFullscreen && ForegroundIsFullscreen();
+            bool hide = C.HideFullscreen && ForegroundIsFullscreen(Screen.FromPoint(new Point(x, y + h / 2)).DeviceName);
             if (hide) { if (Visible) Visible = false; return; }
             if (!Visible) Visible = true;
 
@@ -1934,14 +2491,16 @@ namespace UsageMonitor
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         }
 
-        static bool ForegroundIsFullscreen()
+        // only a full-screen app on the strip's own screen counts
+        static bool ForegroundIsFullscreen(string stripScreen)
         {
             IntPtr fg = Native.GetForegroundWindow(); if (fg == IntPtr.Zero) return false;
             var sb = new StringBuilder(64); Native.GetClassName(fg, sb, 64);
             string cls = sb.ToString();
             if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
             Native.RECT r; if (!Native.GetWindowRect(fg, out r)) return false;
-            var scr = Screen.FromHandle(fg).Bounds;
+            var on = Screen.FromHandle(fg); if (on.DeviceName != stripScreen) return false;
+            var scr = on.Bounds;
             return r.Left <= scr.Left && r.Top <= scr.Top && r.Right >= scr.Right && r.Bottom >= scr.Bottom;
         }
 
@@ -1989,8 +2548,8 @@ namespace UsageMonitor
                 down = false;
                 if (moved)
                 {
-                    Native.RECT tb; IntPtr t = Native.FindWindow("Shell_TrayWnd", null);
-                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) { Program.Cfg.OffsetX = Math.Max(0, Left - tb.Left); Program.Cfg.Save(); }
+                    Native.RECT tb; IntPtr t = TaskbarProbe.On(Screen.FromPoint(Cursor.Position).DeviceName);
+                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) SetScreen(Screen.FromHandle(t).DeviceName, Math.Max(0, Left - tb.Left));
                 }
                 else ToggleDetail(null);
             }
@@ -2310,7 +2869,17 @@ namespace UsageMonitor
                 Tile(new Rectangle(p, y, tw, th), "Disk", F.Pct(s.Disk), F.Rate(s.DiskR + s.DiskW), s.hDisk.Values(), 100, T.M("disk", T.Dark));
                 Tile(new Rectangle(p + tw + gap, y, tw, th), "Download", F.Rate(s.Down), "", s.hDown.Values(), 0, T.M("down", T.Dark));
                 Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "Upload", F.Rate(s.Up), "", s.hUp.Values(), 0, T.M("up", T.Dark));
-                y += th;
+                y += th + gap;
+                const string na = "Not available";
+                bool hasTemp = !double.IsNaN(s.GpuTemp), hasFan = !double.IsNaN(s.GpuFan);
+                bool hasCpuTemp = !double.IsNaN(s.CpuTemp);
+                Tile(new Rectangle(p, y, tw, th), "CPU temp", hasCpuTemp ? F.Num(s.CpuTemp, 0) + " °C" : na, "", hasCpuTemp ? s.hCpuTemp.Values() : new double[0], 100, T.M("cpu", T.Dark));
+                Tile(new Rectangle(p + tw + gap, y, tw, th), "GPU temp", hasTemp ? F.Num(s.GpuTemp, 0) + " °C" : na, "", hasTemp ? s.hGpuTemp.Values() : new double[0], 100, T.M("gpu", T.Dark));
+                Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "GPU fan", hasFan ? F.Pct(s.GpuFan) : na, hasFan && s.GpuFan == 0 ? "stopped" : "", hasFan ? s.hGpuFan.Values() : new double[0], 100, T.M("gpu", T.Dark));
+                y += th + gap;
+                Draw.Text(g, "CPU / case fans", fLbl, T.Dim, p + S(2), y);
+                Draw.TextR(g, F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : na, fVal, T.Text, W - p - S(2), y);
+                y += S(17);
 
                 // ---- battery + stats table
                 var since = DateTime.Now - s.ResetAt;
@@ -2327,7 +2896,13 @@ namespace UsageMonitor
                 }
                 rows.Add(Tuple.Create("CPU", s.sCpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("GPU", s.sGpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
-                rows.Add(Tuple.Create("Memory", s.sRam, (Func<double, string>)(v => F.Num(v, 1) + " %")));
+                if (hasCpuTemp) rows.Add(Tuple.Create("CPU temp", s.sCpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                if (hasTemp)
+                {
+                    rows.Add(Tuple.Create("GPU temp", s.sGpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                    rows.Add(Tuple.Create("GPU fan", s.sGpuFan, (Func<double, string>)(v => F.Pct(v))));
+                }
+                rows.Add(Tuple.Create("Memory", s.sRam,(Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("Download", s.sDown, (Func<double, string>)(v => F.Rate(v))));
                 rows.Add(Tuple.Create("Upload", s.sUp, (Func<double, string>)(v => F.Rate(v))));
 
@@ -2789,7 +3364,7 @@ namespace UsageMonitor
         {
             var p = Page("design");
             p.Controls.Add(Head("Design"));
-            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design."));
+            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design.\nTip: right-click the strip and pick Design to switch without opening Settings."));
             var grid = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, MaximumSize = new Size(S(560), 0), Width = S(560), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(4)) };
             foreach (var d in Settings.Designs)
             {
@@ -2928,7 +3503,7 @@ namespace UsageMonitor
         {
             var p = Page("general");
             p.Controls.Add(Head("Position"));
-            p.Controls.Add(Note("Drag the strip along the taskbar to move it. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
+            p.Controls.Add(Note("Drag the strip along the taskbar to move it, including onto another screen's taskbar. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
             var back = new HdrButton("Reset position") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, S(4), 0, S(6)) };
             var backFlash = new System.Windows.Forms.Timer { Interval = 1600 };
             backFlash.Tick += (s, e) => { backFlash.Stop(); back.Text = "Reset position"; back.Invalidate(); };
@@ -2939,6 +3514,15 @@ namespace UsageMonitor
                 back.Text = "Moved back  ✓"; back.Invalidate(); backFlash.Stop(); backFlash.Start();
             };
             p.Controls.Add(back);
+            var other = new HdrButton("Other screen") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, 0, 0, S(4)) };
+            var otherLbl = Note("");
+            other.Click += (s, e) =>
+            {
+                bool ok = bar.MoveScreen();
+                if (ok) { w.ScreenName = Program.Cfg.ScreenName; w.OffsetX = Program.Cfg.OffsetX; Changed(); }
+                otherLbl.Text = ok ? "" : BarForm.NoOtherTaskbar;
+            };
+            p.Controls.Add(other); p.Controls.Add(otherLbl);
 
             p.Controls.Add(Head("Memory"));
             p.Controls.Add(Note("Clears Windows' standby cache and trims every app's memory, like RAMMap's \u201cEmpty Standby List\u201d and \u201cEmpty Working Sets\u201d. Windows asks for admin permission each time. Apps can feel a little slower for a moment while they reload what they need."));
