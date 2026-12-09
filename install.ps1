@@ -15,11 +15,13 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 New-ItemProperty -Path $run -Name UsageMonitor -Value "`"$exe`"" -PropertyType String -Force | Out-Null
 foreach ($old in 'AIBatteryUsageMonitor', 'PulseBar') { Remove-ItemProperty -Path $run -Name $old -ErrorAction SilentlyContinue }
 
-# shortcut on the desktop
-$lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Usage Monitor.lnk'
+# shortcuts on the desktop and in the Start menu (where you can right-click > Pin to taskbar)
 $sh = New-Object -ComObject WScript.Shell
-$sc = $sh.CreateShortcut($lnk); $sc.TargetPath = $exe; $sc.WorkingDirectory = $dest
-$sc.IconLocation = "$exe,0"; $sc.Description = 'Usage Monitor: AI limits, battery power and system load on the taskbar'; $sc.Save()
+foreach ($folder in 'Desktop', 'Programs') {
+  $sc = $sh.CreateShortcut((Join-Path ([Environment]::GetFolderPath($folder)) 'Usage Monitor.lnk'))
+  $sc.TargetPath = $exe; $sc.WorkingDirectory = $dest
+  $sc.IconLocation = "$exe,0"; $sc.Description = 'Usage Monitor: AI limits, battery power and system load on the taskbar'; $sc.Save()
+}
 
 # start through Explorer so it isn't tied to this terminal
 Start-Process explorer.exe $exe

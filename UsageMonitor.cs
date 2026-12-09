@@ -35,6 +35,8 @@ namespace UsageMonitor
         public static string SnapshotDir;
         public const string AppName = "Usage Monitor";
 
+        public static EventWaitHandle ShowRequest;
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -45,7 +47,10 @@ namespace UsageMonitor
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
             var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
-            if (!created) return;
+            // opening the app again (say from a pinned taskbar icon) shows the running one's panel
+            var show = new EventWaitHandle(false, EventResetMode.AutoReset, SnapshotDir != null ? "UsageMonitor_SnapShow" : "UsageMonitor_Show");
+            if (!created) { Native.AllowSetForegroundWindow(-1); show.Set(); return; }
+            ShowRequest = show;
             try { Native.SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
@@ -352,6 +357,7 @@ namespace UsageMonitor
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
@@ -1550,7 +1556,12 @@ namespace UsageMonitor
             get { var cp = base.CreateParams; cp.ExStyle |= 0x80 /*toolwindow*/ | 0x08000000 /*noactivate*/ | 0x8 /*topmost*/ | 0x80000 /*layered*/; return cp; }
         }
         protected override bool ShowWithoutActivation { get { return true; } }
-        protected override void OnLoad(EventArgs e) { base.OnLoad(e); timer.Start(); Tick(); }
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e); timer.Start(); Tick();
+            var ui = SynchronizationContext.Current;
+            ThreadPool.RegisterWaitForSingleObject(Program.ShowRequest, (state, timedOut) => ui.Post(_ => ToggleDetail(true), null), null, -1, false);
+        }
         public const string NoOtherTaskbar = "No other screen has a taskbar. In Windows Settings > Personalisation > Taskbar > Taskbar behaviours, turn on \"Show my taskbar on all displays\".";
 
         // next screen with a taskbar, next to its clock

@@ -56,6 +56,8 @@ Every design can be combined with:
 
 **Layout**: choose which items show and in what order. Single-line items stack two to a column. If the taskbar runs out of room, reset times are hidden and gauges narrowed first, then items drop off from the end of the list.
 
+**Pin it**: after installing, search for Usage Monitor in the Start menu, right-click it and choose **Pin to taskbar**. Clicking the pinned icon opens the details panel.
+
 **AI usage** options:
 - Show **used** or **remaining**.
 - Reset time as a **countdown** (`3h`), **clock time** (`21:10`) or hidden.
