@@ -94,9 +94,9 @@ namespace UsageMonitor
             new[]{"eq","Equalizer","Rising bars that warm up as they fill"},
             new[]{"glass","Glass","Frosted capsules with glossy bars"},
             new[]{"badges","Badges","Each number on a chip tinted by load"},
-            new[]{"spectrum","Spectrum","Cool-to-hot scale with a marker"},
+            new[]{"spectrum","Spectrum","Live graphs and scales, blue to red"},
             new[]{"lcd","LCD","Amber calculator screen with ghost digits"},
-            new[]{"underline","Underline","Big numbers; a thin line shows the level"} };
+            new[]{"underline","Underline","Big numbers, live graphs, level lines"} };
 
         public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
@@ -1450,9 +1450,8 @@ namespace UsageMonitor
         {
             using (var p = Round(r, rad)) using (var b = new SolidBrush(c)) g.FillPath(b, p);
         }
-        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        static List<PointF> SparkPoints(RectangleF r, double[] v, double scale)
         {
-            if (v == null || v.Length < 2) return;
             double max = scale > 0 ? scale : Math.Max(1, v.Max() * 1.15);
             var pts = new List<PointF>();
             float step = r.Width / (Math.Max(v.Length, 60) - 1);
@@ -1462,10 +1461,34 @@ namespace UsageMonitor
                 double f = Math.Max(0, Math.Min(1, v[i] / max));
                 pts.Add(new PointF(x0 + i * step, (float)(r.Bottom - f * r.Height)));
             }
+            return pts;
+        }
+        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
             var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
             var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2), T.Alpha(c, 110), T.Alpha(c, 0), 90f)) g.FillPolygon(b, area.ToArray());
             using (var p = new Pen(c, Math.Max(1f, Program.S(1.4f)))) g.DrawLines(p, pts.ToArray());
+            g.SmoothingMode = old;
+        }
+        // a sparkline coloured by height: cols[0] at the bottom of the box, the last colour at the top
+        public static void SparkGrad(Graphics g, RectangleF r, double[] v, double scale, Color[] cols, float[] pos)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
+            var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
+            var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2);
+            // angle 270: the first colour sits at the bottom, the last at the top
+            using (var b = new LinearGradientBrush(box, Color.Black, Color.White, 270f))
+            {
+                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 75)).ToArray(), Positions = pos };
+                g.FillPolygon(b, area.ToArray());
+                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                using (var p = new Pen(b, Math.Max(1f, Program.S(1.5f))) { LineJoin = LineJoin.Round }) g.DrawLines(p, pts.ToArray());
+            }
             g.SmoothingMode = old;
         }
         public static void Text(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1776,7 +1799,7 @@ namespace UsageMonitor
                 case "rings": return S(13);
                 case "neon": return S((tight ? 32 : 44) * GK);
                 case "ascii": return asciiW;
-                case "spark": return S((tight ? 30 : 42) * GK);
+                case "spark": case "underline": return S((tight ? 30 : 42) * GK);
                 case "dial": return S(20);
                 case "eq": { float bw = Math.Max(2f, S(3 * GK)); return 6 * bw + 5 * S(1.5f); }
                 case "glass": case "spectrum": return S((tight ? 34 : 48) * GK);
@@ -1954,6 +1977,15 @@ namespace UsageMonitor
                         Color[] cols = mono ? new[] { T.Alpha(Val, 70), T.Alpha(Val, 140), T.Alpha(Val, 200), Val }
                                             : new[] { T.C(0x3fa9ff), T.C(0x4fd88a), T.C(0xffc23d), T.C(0xff5252) };
                         float[] pos = { 0f, 0.45f, 0.75f, 1f };
+                        if (r.Hist != null)
+                        {
+                            // a live graph on the same cool-to-hot scale: low stretches blue, peaks run red
+                            float sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                            var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                            using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                            Draw.SparkGrad(g, sr, r.Hist, r.HistMax, cols, pos);
+                            break;
+                        }
                         using (var path = Draw.Round(rc, h / 2))
                         {
                             using (var b = new LinearGradientBrush(new RectangleF(rc.X - 1, rc.Y, rc.Width + 2, rc.Height), Color.Black, Color.White, 0f))
@@ -1971,6 +2003,15 @@ namespace UsageMonitor
                         var mr = new RectangleF(mx - mw / 2, cy - mhh / 2, mw, mhh);
                         Draw.FillRound(g, RectangleF.Inflate(mr, 1, 1), mw / 2 + 1, T.BarDark ? Color.FromArgb(150, 0, 0, 0) : Color.FromArgb(120, 255, 255, 255));
                         Draw.FillRound(g, mr, mw / 2, Val);
+                        break;
+                    }
+                case "underline":
+                    {
+                        // only rows with a history get here: a sparkline next to the big number
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                        if (r.Hist != null) Draw.Spark(g, sr, r.Hist, r.HistMax, LevelCol(r));
                         break;
                     }
                 case "lcd":
@@ -2339,7 +2380,13 @@ namespace UsageMonitor
             }
             if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); }
             // sparklines are the point of that design, so every row with a history gets one
-            if (gauge == "spark") foreach (var gr in groups) foreach (var r in gr.Rows) if (r.Hist != null) r.Gauge = true;
+            // (Spectrum and Underline show them too; Underline's AI rows keep just their line under the number)
+            foreach (var gr in groups)
+                foreach (var r in gr.Rows)
+                {
+                    if (gauge == "spark" || gauge == "spectrum") { if (r.Hist != null) r.Gauge = true; }
+                    else if (gauge == "underline") r.Gauge = r.Hist != null;
+                }
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 

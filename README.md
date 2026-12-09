@@ -53,9 +53,9 @@ Right-click the strip → **Settings**. There's a live preview at the top. **Sav
 | Equalizer | rising bars that warm up as they fill |
 | Glass | frosted capsules with glossy bars |
 | Badges | each number on a chip tinted by load |
-| Spectrum | cool-to-hot scale with a marker |
+| Spectrum | live graphs coloured blue → red by height, and a cool-to-hot scale with a marker for AI limits |
 | LCD | amber calculator screen with ghost digits |
-| Underline | big numbers; a thin line under each shows the level |
+| Underline | big numbers with a live graph beside them and a thin level line under each |
 
 To switch quickly, right-click the strip → **Design** and pick one.
 
