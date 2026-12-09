@@ -46,6 +46,18 @@ Right-click the strip → **Settings**. There's a live preview at the top. **Sav
 | Dots | five-dot meters |
 | Cards | each group on its own soft tile |
 | Minimal | numbers only |
+| Neon | glowing light bars |
+| Terminal | text-mode bars in green monospace |
+| Sparklines | tiny live graphs of the last minute (CPU, memory, GPU, disk, temperatures, network) |
+| Dials | half-circle speedometers with a needle |
+| Equalizer | rising bars that warm up as they fill |
+| Glass | frosted capsules with glossy bars |
+| Badges | each number on a chip tinted by load |
+| Spectrum | cool-to-hot scale with a marker |
+| LCD | amber calculator screen with ghost digits |
+| Underline | big numbers; a thin line under each shows the level |
+
+To switch quickly, right-click the strip → **Design** and pick one.
 
 Every design can be combined with:
 - **Colours**: brand (each AI in its own colour), monochrome, or traffic light (green → amber → red as a limit fills).

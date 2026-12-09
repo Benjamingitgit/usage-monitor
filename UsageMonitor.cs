@@ -86,7 +86,17 @@ namespace UsageMonitor
             new[]{"rings","Rings","Small circular gauges"},
             new[]{"dots","Dots","Five-dot meters"},
             new[]{"cards","Cards","Each group on its own soft tile"},
-            new[]{"minimal","Minimal","Numbers only, nothing else"} };
+            new[]{"minimal","Minimal","Numbers only, nothing else"},
+            new[]{"neon","Neon","Glowing light bars, like a night city"},
+            new[]{"terminal","Terminal","Text-mode bars in green monospace"},
+            new[]{"spark","Sparklines","Tiny live graphs of the last minute"},
+            new[]{"dial","Dials","Half-circle speedometers with a needle"},
+            new[]{"eq","Equalizer","Rising bars that warm up as they fill"},
+            new[]{"glass","Glass","Frosted capsules with glossy bars"},
+            new[]{"badges","Badges","Each number on a chip tinted by load"},
+            new[]{"spectrum","Spectrum","Cool-to-hot scale with a marker"},
+            new[]{"lcd","LCD","Amber calculator screen with ghost digits"},
+            new[]{"underline","Underline","Big numbers; a thin line shows the level"} };
 
         public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
@@ -285,7 +295,12 @@ namespace UsageMonitor
             if (double.IsNaN(v)) return normal;
             return v >= hot ? Red : v >= warn ? Amber : normal;
         }
-        public static Color Alpha(Color c, int a) { return Color.FromArgb(a, c.R, c.G, c.B); }
+        public static Color Alpha(Color c, int a) { return Color.FromArgb(Math.Max(0, Math.Min(255, a)), c.R, c.G, c.B); }
+        public static Color Mix(Color a, Color b, double t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
         // one colour per metric, shared by the taskbar strip and the panel
         public static Color M(string id, bool dark)
         {
@@ -1568,6 +1583,17 @@ namespace UsageMonitor
             menu = new ContextMenuStrip();
             menu.Items.Add("Show details", null, (s, e) => ToggleDetail(true));
             menu.Items.Add("Reset power / stats", null, (s, e) => Program.Sys.Reset());
+            // quick design switcher, right on the strip's menu
+            var designs = new ToolStripMenuItem("Design");
+            foreach (var dz in Settings.Designs)
+            {
+                string id = dz[0];
+                var it = new ToolStripMenuItem(dz[1]) { Tag = id, ToolTipText = dz[2] };
+                it.Click += (s, e) => { Program.Cfg.Design = id; Program.Cfg.Save(); Tick(); };
+                designs.DropDownItems.Add(it);
+            }
+            designs.DropDownOpening += (s, e) => { foreach (ToolStripMenuItem it in designs.DropDownItems) it.Checked = (string)it.Tag == Program.Cfg.Design; };
+            menu.Items.Add(designs);
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
             menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
                 MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
@@ -1686,19 +1712,51 @@ namespace UsageMonitor
         static Settings C { get { return Program.Cfg; } }
 
         bool tight;          // shrunk to fit
-        string gauge, deco;  // from the design: gauge = segments|pills|rings|dots|none, deco = divider|cards|space
+        // from the design: gauge = segments|pills|rings|dots|neon|ascii|spark|dial|eq|glass|badge|spectrum|lcd|underline|none,
+        // deco = divider|cards|glass|lcd|space
+        string gauge, deco, dz;
+        bool themed;         // terminal and LCD use one colour of their own for everything
+        Font fLab, fVal;     // label and value fonts (same as fText except in a few designs)
+        string fontKey;
+        float asciiW, rowH;
 
-        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
+        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; public double[] Hist; public double HistMax; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double BoardFan, CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public double BoardFan, CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt;
+                     public double[] HCpu, HRam, HGpu, HDisk, HDown, HUp, HCpuT, HGpuT, HGpuF; }
 
         void Fonts()
         {
             float sz = C.TextSize == "small" ? 8.25f : C.TextSize == "large" ? 10f : 9f;
-            if (fText != null && Math.Abs(fText.SizeInPoints - sz) < 0.01f) return;
-            fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
+            string d = C.Design, key = sz.ToString(CultureInfo.InvariantCulture) + "|" + d;
+            if (fText != null && key == fontKey) return;
+            fontKey = key;
+            if (d == "terminal") fText = Pick(sz, "Cascadia Mono", "Consolas");
+            else if (d == "lcd") fText = new Font(Pick(sz, "Consolas", "Cascadia Mono"), FontStyle.Bold);
+            else fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
             fGlyph = new Font("Segoe UI Symbol", sz + 1f);
+            fLab = d == "underline" ? Pick(sz - 1.25f, "Segoe UI Variable Small", "Segoe UI") : fText;
+            fVal = d == "underline" ? Pick(sz + 1.75f, "Segoe UI Semibold", "Segoe UI") : fText;
+        }
+
+        // the single colour of the terminal and LCD designs
+        Color Theme { get { return dz == "lcd" ? T.C(0xffb43c) : T.BarDark ? T.C(0x4ff07a) : T.C(0x127a30); } }
+        Color LblFor(Row r) { return themed ? T.Alpha(Theme, 150) : r.LabelColor == Color.Empty ? Lbl : r.LabelColor; }
+        Color ValFor(Row r)
+        {
+            if (r.ValColor != Color.Empty) return r.ValColor;
+            if (themed) return Theme;
+            if (dz == "neon" && r.Accent != Color.Empty && C.ColorMode != "mono") return T.BarDark ? T.Mix(r.Accent, Color.White, 0.45) : r.Accent;
+            return Val;
+        }
+        static double Clamp01(double f) { return double.IsNaN(f) ? 0 : Math.Max(0, Math.Min(1, f)); }
+        // a row's own colour, or green / amber / red by level when it has none (temperatures, fans)
+        Color LevelCol(Row r)
+        {
+            if (r.Accent != Color.Empty || C.ColorMode != "brand" || themed) return FillFor(r);
+            double u = Clamp01(double.IsNaN(r.Used) ? r.Frac : r.Used);
+            return u >= 0.85 ? T.Red : u >= 0.6 ? T.Amber : T.Green;
         }
 
         void Txt2(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1716,12 +1774,20 @@ namespace UsageMonitor
                 case "pills": return S((tight ? 34 : 48) * GK);
                 case "dots": return 5 * S(6) + 4 * S(3 * GK);
                 case "rings": return S(13);
+                case "neon": return S((tight ? 32 : 44) * GK);
+                case "ascii": return asciiW;
+                case "spark": return S((tight ? 30 : 42) * GK);
+                case "dial": return S(20);
+                case "eq": { float bw = Math.Max(2f, S(3 * GK)); return 6 * bw + 5 * S(1.5f); }
+                case "glass": case "spectrum": return S((tight ? 34 : 48) * GK);
+                case "lcd": { float sw = Math.Max(2f, S(2.5f * GK)); return 10 * sw + 9 * S(1); }
             }
-            return 0;
+            return 0;   // none, badge and underline sit on the value itself
         }
 
         Color FillFor(Row r)
         {
+            if (themed && C.ColorMode != "heat") return Theme;
             if (C.ColorMode == "mono") return Val;
             if (C.ColorMode == "heat")
             {
@@ -1784,6 +1850,179 @@ namespace UsageMonitor
                                 g.DrawArc(p, rc, -90, (float)(f * 360));
                         break;
                     }
+                case "neon":
+                    {
+                        // a bright core with a soft halo and a hot tip
+                        float w = GaugeW(), h = Math.Max(2f, S(3));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, T.Alpha(fill, 45));
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        for (int k = 3; k >= 1; k--)
+                        {
+                            var gr = RectangleF.Inflate(fr, k * S(1.1f), k * S(1.1f));
+                            Draw.FillRound(g, gr, gr.Height / 2, T.Alpha(fill, T.BarDark ? 26 : 18));
+                        }
+                        Draw.FillRound(g, fr, h / 2, T.BarDark ? T.Mix(fill, Color.White, 0.3) : fill);
+                        float tip = S(2.4f);
+                        using (var b = new SolidBrush(T.BarDark ? T.Mix(fill, Color.White, 0.75) : fill)) g.FillEllipse(b, fr.Right - tip, cy - tip, tip * 2, tip * 2);
+                        break;
+                    }
+                case "ascii":
+                    {
+                        // [█████░░░] in the terminal font
+                        int n = 8, lit = (int)Math.Round(f * n);
+                        string a = new string('█', lit), b = new string('█', n - lit);   // the empty part is the same block, dimmed
+                        float th = H(g, fText), ty = cy - th / 2, bx = x;
+                        Color br = T.Alpha(fill, 120);
+                        Txt2(g, "[", fText, br, bx, ty); bx += M(g, "[", fText);
+                        if (lit > 0) { Txt2(g, a, fText, fill, bx, ty); bx += M(g, a, fText); }
+                        if (n - lit > 0) { Txt2(g, b, fText, T.Alpha(fill, 42), bx, ty); bx += M(g, b, fText); }
+                        Txt2(g, "]", fText, br, bx, ty);
+                        break;
+                    }
+                case "spark":
+                    {
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var rc = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, rc.X, rc.Bottom, rc.Right, rc.Bottom);
+                        if (r.Hist != null && r.Hist.Length >= 2) Draw.Spark(g, rc, r.Hist, r.HistMax, LevelCol(r));
+                        else
+                        {
+                            // no history (AI limits): a thin level line instead
+                            float h = Math.Max(2f, S(2.5f));
+                            var lr = new RectangleF(x, cy - h / 2, w, h);
+                            Draw.FillRound(g, lr, h / 2, Track);
+                            if (f > 0) Draw.FillRound(g, new RectangleF(x, lr.Y, Math.Max(h, (float)(w * f)), h), h / 2, fill);
+                        }
+                        break;
+                    }
+                case "dial":
+                    {
+                        float w = S(20), th = Math.Max(1.5f, S(2.2f)), rad = w / 2 - th / 2;
+                        float ccx = x + w / 2, ccy = cy + rad * 0.45f;
+                        var arc = new RectangleF(ccx - rad, ccy - rad, rad * 2, rad * 2);
+                        using (var p = new Pen(Track, th)) g.DrawArc(p, arc, 180, 180);
+                        if (f > 0.005)
+                            using (var p = new Pen(fill, th) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawArc(p, arc, 180, (float)(f * 180));
+                        double ang = Math.PI * (1 + f);
+                        float nl = rad * 0.8f;
+                        using (var p = new Pen(Val, Math.Max(1f, S(1.3f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                            g.DrawLine(p, ccx, ccy, ccx + (float)Math.Cos(ang) * nl, ccy + (float)Math.Sin(ang) * nl);
+                        float hub = S(1.8f);
+                        using (var b = new SolidBrush(Val)) g.FillEllipse(b, ccx - hub, ccy - hub, hub * 2, hub * 2);
+                        break;
+                    }
+                case "eq":
+                    {
+                        // six bars of rising height; the higher ones run warmer
+                        int n = 6; float bw = Math.Max(2f, S(3 * GK)), gp = S(1.5f), mh = S(12), bottom = cy + mh / 2;
+                        double filled = f * n;
+                        bool mono = C.ColorMode == "mono";
+                        for (int i = 0; i < n; i++)
+                        {
+                            float bh = mh * (0.35f + 0.65f * i / (n - 1));
+                            var rc = new RectangleF(x + i * (bw + gp), bottom - bh, bw, bh);
+                            double t = i / (double)(n - 1);
+                            Color c = mono ? Val : themed && C.ColorMode != "heat" ? Theme
+                                    : t < 0.6 ? T.Mix(fill, T.Amber, t / 0.6) : T.Mix(T.Amber, T.Red, (t - 0.6) / 0.4);
+                            double part = filled - i;
+                            Draw.FillRound(g, rc, S(1), part >= 0.5 ? c : part > 0.1 ? T.Alpha(c, 130) : Track);
+                        }
+                        break;
+                    }
+                case "glass":
+                    {
+                        float w = GaugeW(), h = S(6);
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, Track);
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        using (var b = new LinearGradientBrush(new RectangleF(fr.X, fr.Y - 1, fr.Width, fr.Height + 2), T.Mix(fill, Color.White, 0.5), fill, 90f))
+                        using (var p = Draw.Round(fr, h / 2)) g.FillPath(b, p);
+                        if (fr.Width > h)
+                            using (var p = new Pen(Color.FromArgb(120, 255, 255, 255), 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawLine(p, fr.X + h / 2, fr.Y + S(1.3f), fr.Right - h / 2, fr.Y + S(1.3f));
+                        break;
+                    }
+                case "spectrum":
+                    {
+                        // full cool-to-hot scale, dim beyond the level, with a marker at the level
+                        float w = GaugeW(), h = Math.Max(3f, S(4));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        bool mono = C.ColorMode == "mono";
+                        Color[] cols = mono ? new[] { T.Alpha(Val, 70), T.Alpha(Val, 140), T.Alpha(Val, 200), Val }
+                                            : new[] { T.C(0x3fa9ff), T.C(0x4fd88a), T.C(0xffc23d), T.C(0xff5252) };
+                        float[] pos = { 0f, 0.45f, 0.75f, 1f };
+                        using (var path = Draw.Round(rc, h / 2))
+                        {
+                            using (var b = new LinearGradientBrush(new RectangleF(rc.X - 1, rc.Y, rc.Width + 2, rc.Height), Color.Black, Color.White, 0f))
+                            {
+                                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 70)).ToArray(), Positions = pos };
+                                g.FillPath(b, path);
+                                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                                var st = g.Save();
+                                g.SetClip(new RectangleF(rc.X, rc.Y - 1, (float)(w * f), rc.Height + 2));
+                                g.FillPath(b, path);
+                                g.Restore(st);
+                            }
+                        }
+                        float mx = x + (float)(w * f), mw = Math.Max(2f, S(2.5f)), mhh = S(11);
+                        var mr = new RectangleF(mx - mw / 2, cy - mhh / 2, mw, mhh);
+                        Draw.FillRound(g, RectangleF.Inflate(mr, 1, 1), mw / 2 + 1, T.BarDark ? Color.FromArgb(150, 0, 0, 0) : Color.FromArgb(120, 255, 255, 255));
+                        Draw.FillRound(g, mr, mw / 2, Val);
+                        break;
+                    }
+                case "lcd":
+                    {
+                        int n = 10; float sw = Math.Max(2f, S(2.5f * GK)), gp = S(1), h = S(8);
+                        int lit = (int)Math.Round(f * n);
+                        for (int i = 0; i < n; i++)
+                            using (var b = new SolidBrush(i < lit ? fill : T.Alpha(fill, 38)))
+                                g.FillRectangle(b, x + i * (sw + gp), cy - h / 2, sw, h);
+                        break;
+                    }
+            }
+        }
+
+        // backing behind each group for the card, glass and LCD designs
+        void PaintPanel(Graphics gg, RectangleF rc)
+        {
+            if (deco == "cards")
+            {
+                float ch = rc.Height * C.CardH / 100f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                float rad = Math.Min(ch / 2f, S(C.CardRadius));
+                int a = (int)Math.Round(C.CardAlpha * 2.55);
+                Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
+                if (C.CardBorder)
+                    using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
+            }
+            else if (deco == "glass")
+            {
+                float ch = rc.Height * 0.74f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                var gr = new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2);
+                using (var path = Draw.Round(cr, ch / 2))
+                {
+                    Color top = T.BarDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(235, 255, 255, 255);
+                    Color bot = T.BarDark ? Color.FromArgb(12, 255, 255, 255) : Color.FromArgb(150, 255, 255, 255);
+                    using (var b = new LinearGradientBrush(gr, top, bot, 90f)) gg.FillPath(b, path);
+                    Color e1 = T.BarDark ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(255, 255, 255, 255);
+                    Color e2 = T.BarDark ? Color.FromArgb(16, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0);
+                    using (var b = new LinearGradientBrush(gr, e1, e2, 90f)) using (var pen = new Pen(b, 1f)) gg.DrawPath(pen, path);
+                }
+            }
+            else if (deco == "lcd")
+            {
+                float ch = rc.Height * 0.72f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                using (var path = Draw.Round(cr, S(4)))
+                {
+                    using (var b = new LinearGradientBrush(new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2), T.C(0x1f190c), T.C(0x110d05), 90f)) gg.FillPath(b, path);
+                    using (var pen = new Pen(T.C(0x4a3a17), 1f)) gg.DrawPath(pen, path);
+                }
+                using (var pen = new Pen(Color.FromArgb(120, 0, 0, 0), 1f)) gg.DrawLine(pen, cr.X + S(4), cr.Y + 1.5f, cr.Right - S(4), cr.Y + 1.5f);
             }
         }
 
@@ -1795,7 +2034,7 @@ namespace UsageMonitor
         {
             var st = g.Save(); g.SmoothingMode = SmoothingMode.AntiAlias;
             float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, z = r.Width;
-            bool brand = C.ColorMode != "mono";
+            bool brand = C.ColorMode != "mono" && !themed;
             if (id == "claude")
             {
                 // radiating spark: 12 tapered rays of uneven length
@@ -1849,47 +2088,67 @@ namespace UsageMonitor
         // ---- one group -> a measured, paintable chip
         Chip Make(Graphics g, Group grp)
         {
-            bool card = deco == "cards";
-            float pad = card ? S(C.CardPad * (tight ? 0.7f : 1f)) : 0;
+            bool panel = deco == "cards" || deco == "glass" || deco == "lcd";
+            float pad = deco == "cards" ? S(C.CardPad * (tight ? 0.7f : 1f)) : deco == "glass" ? S(tight ? 8 : 12) : deco == "lcd" ? S(tight ? 6 : 8) : 0;
             float glyphW = grp.Glyph != null ? IconSz + S(6) : 0;
-            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fText));
+            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fLab));
             float labGap = labW > 0 ? S(6) : 0;
-            bool gauges = gauge != "none" && grp.Rows.Any(r => r.Gauge);
+            bool gauges = GaugeW() > 0 && grp.Rows.Any(r => r.Gauge);
             float gw = gauges ? GaugeW() + S(6) : 0;
-            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fText), r.Tmpl == null ? 0 : M(g, r.Tmpl, fText)));
-            float w = pad * 2 + glyphW + labW + labGap + gw + valW;
+            float bp = gauge == "badge" ? S(6) : 0;   // room inside a badge
+            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fVal), r.Tmpl == null ? 0 : M(g, r.Tmpl, fVal)));
+            float w = pad * 2 + glyphW + labW + labGap + gw + valW + bp * 2;
             return new Chip
             {
                 W = w,
                 Paint = (gg, rc) =>
                 {
-                    if (card)
-                    {
-                        float ch = rc.Height * C.CardH / 100f;
-                        var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
-                        float rad = Math.Min(ch / 2f, S(C.CardRadius));
-                        int a = (int)Math.Round(C.CardAlpha * 2.55);
-                        Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
-                        if (C.CardBorder)
-                            using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
-                    }
-                    float th = H(gg, fText), lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
+                    if (panel) PaintPanel(gg, rc);
+                    float th = H(gg, fVal), lth = H(gg, fLab);
+                    float lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
                     float top = rc.Y + (rc.Height - lh * grp.Rows.Count) / 2f;
                     float x = rc.X + pad;
+                    rowH = lh;
                     if (grp.Glyph != null)
                     {
-                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), grp.GlyphColor);
+                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), themed ? Theme : grp.GlyphColor);
                         x += glyphW;
                     }
                     for (int i = 0; i < grp.Rows.Count; i++)
                     {
                         var r = grp.Rows[i];
                         float cy = top + lh * i + lh / 2f;
-                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), r.LabelColor == Color.Empty ? Lbl : r.LabelColor);
-                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fText, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, fText) / 2f);
+                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), themed ? Theme : LblFor(r));
+                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fLab, LblFor(r), x, cy - lth / 2f);
                         float vx = x + labW + labGap;
                         if (gauges) { if (r.Gauge) DrawGauge(gg, vx, cy, r); vx += gw; }
-                        Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, cy - th / 2f);
+                        Color vc = ValFor(r);
+                        if (gauge == "badge")
+                        {
+                            // a chip behind the number, stronger as the level rises
+                            float bh = Math.Min(th + S(2), lh - S(1.5f));
+                            var br = new RectangleF(vx, cy - bh / 2f, valW + bp * 2, bh);
+                            Color bc;
+                            if (r.ValColor != Color.Empty) bc = T.Alpha(r.ValColor, T.BarDark ? 120 : 95);
+                            else if (!double.IsNaN(r.Frac)) bc = T.Alpha(LevelCol(r), (int)(45 + 110 * Clamp01(r.Frac)));
+                            else bc = Track;
+                            Draw.FillRound(gg, br, S(4), bc);
+                            vc = Val; vx += bp;
+                        }
+                        if (deco == "lcd")
+                        {
+                            // unlit segments: every digit shows a faint 8 behind it
+                            string ghost = new string(r.Value.Select(ch => char.IsDigit(ch) ? '8' : ch).ToArray());
+                            Txt2(gg, ghost, fVal, T.Alpha(Theme, 30), vx, cy - th / 2f);
+                        }
+                        Txt2(gg, r.Value, fVal, vc, vx, cy - th / 2f);
+                        if (gauge == "underline" && !double.IsNaN(r.Frac))
+                        {
+                            float uh = Math.Max(1.5f, S(1.8f)), uy = cy + th * 0.40f;
+                            Draw.FillRound(gg, new RectangleF(vx, uy, valW, uh), uh / 2, Track);
+                            double ff = Clamp01(r.Frac);
+                            if (ff > 0) Draw.FillRound(gg, new RectangleF(vx, uy, Math.Max(uh, (float)(valW * ff)), uh), uh / 2, LevelCol(r));
+                        }
                     }
                 }
             };
@@ -1898,9 +2157,22 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 30, BoardFan = 45, Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 30, BoardFan = 45, Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83),
+                                        HCpu = Fake(1, 23, 12), HRam = Fake(2, 61, 2), HGpu = Fake(3, 8, 6), HDisk = Fake(4, 3, 3), HDown = Fake(5, 1.4e6, 9e5), HUp = Fake(6, 86e3, 50e3),
+                                        HCpuT = Fake(7, 52, 6), HGpuT = Fake(8, 41, 3), HGpuF = Fake(9, 30, 4) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFan = s.BoardFan, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            const int n = 60;   // about the last minute
+            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFan = s.BoardFan, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt,
+                                            HCpu = Last(s.hCpu, n), HRam = Last(s.hRam, n), HGpu = Last(s.hGpu, n), HDisk = Last(s.hDisk, n), HDown = Last(s.hDown, n), HUp = Last(s.hUp, n),
+                                            HCpuT = Last(s.hCpuTemp, n), HGpuT = Last(s.hGpuTemp, n), HGpuF = Last(s.hGpuFan, n) };
+        }
+        static double[] Last(Ring r, int n) { var v = r.Values(); return v.Length <= n ? v : v.Skip(v.Length - n).ToArray(); }
+        // wavy sample history for the previews in Settings
+        static double[] Fake(int seed, double mid, double amp)
+        {
+            var v = new double[60];
+            for (int i = 0; i < v.Length; i++) v[i] = Math.Max(0, mid + amp * (0.7 * Math.Sin(i * 0.31 + seed) + 0.4 * Math.Sin(i * 1.13 + seed * 2.1)));
+            return v;
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1945,10 +2217,23 @@ namespace UsageMonitor
         List<Chip> Build(Graphics g, bool compact, bool demo = false)
         {
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            tight = compact; Fonts();
-            string d = C.Design;
-            gauge = d == "minimal" ? "none" : d == "cards" ? "pills" : d;
-            deco = d == "cards" ? "cards" : (d == "segments" || d == "pills" || d == "dots") ? "divider" : "space";
+            tight = compact;
+            string d = C.Design; dz = d;
+            switch (d)
+            {
+                case "minimal": gauge = "none"; deco = "space"; break;
+                case "cards": gauge = "pills"; deco = "cards"; break;
+                case "segments": case "pills": case "dots": gauge = d; deco = "divider"; break;
+                case "terminal": gauge = "ascii"; deco = "divider"; break;
+                case "spark": case "eq": case "spectrum": gauge = d; deco = "divider"; break;
+                case "glass": gauge = "glass"; deco = "glass"; break;
+                case "lcd": gauge = "lcd"; deco = "lcd"; break;
+                case "badges": gauge = "badge"; deco = "space"; break;
+                default: gauge = d; deco = "space"; break;   // rings, neon, dial, underline
+            }
+            themed = d == "terminal" || d == "lcd";
+            Fonts();
+            asciiW = M(g, "[" + new string('█', 8) + "]", fText);
             bool dk = T.BarDark, mono = C.ColorMode == "mono";
             var s = Take(demo);
 
@@ -1967,27 +2252,30 @@ namespace UsageMonitor
                             double hot = id == "ram" ? 92 : 85, warn = id == "ram" ? 80 : 60;
                             single(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%",
                                              Gauge = C.SysGauges, Frac = v / 100, Accent = T.M(id, dk),
-                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
+                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty,
+                                             Hist = id == "cpu" ? s.HCpu : id == "ram" ? s.HRam : id == "gpu" ? s.HGpu : s.HDisk, HistMax = 100 });
                             break;
                         }
                     case "cputemp": case "gputemp":
                         {
                             double v = id == "cputemp" ? s.CpuTemp : s.GpuTemp;
                             single(new Row { Label = id == "cputemp" ? "CPU" : "GPU", Value = double.IsNaN(v) ? "n/a" : F.Num(v, 0) + " °C", Tmpl = "100 °C",
-                                             ValColor = v >= 85 ? T.Red : v >= 70 ? T.Amber : Color.Empty });
+                                             ValColor = v >= 85 ? T.Red : v >= 70 ? T.Amber : Color.Empty,
+                                             Frac = v / 100, Hist = double.IsNaN(v) ? null : id == "cputemp" ? s.HCpuT : s.HGpuT, HistMax = 100 });
                             break;
                         }
                     case "gpufan":
-                        single(new Row { Label = "GFAN", Value = F.Has(s.GpuFan) ? F.Pct(s.GpuFan) : "n/a", Tmpl = "100%" });
+                        single(new Row { Label = "GFAN", Value = F.Has(s.GpuFan) ? F.Pct(s.GpuFan) : "n/a", Tmpl = "100%",
+                                         Frac = s.GpuFan / 100, Hist = F.Has(s.GpuFan) ? s.HGpuF : null, HistMax = 100 });
                         break;
                     case "boardfan":
-                        single(new Row { Label = "FAN", Value = F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : "n/a", Tmpl = "100%" });
+                        single(new Row { Label = "FAN", Value = F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : "n/a", Tmpl = "100%", Frac = s.BoardFan / 100 });
                         break;
                     case "net":
                         {
                             var gr = new Group();
-                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk) });
-                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk) });
+                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk), Accent = T.M("down", dk), Hist = s.HDown });
+                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk), Accent = T.M("up", dk), Hist = s.HUp });
                             multi(gr);
                             break;
                         }
@@ -2050,10 +2338,12 @@ namespace UsageMonitor
                 }
             }
             if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); }
+            // sparklines are the point of that design, so every row with a history gets one
+            if (gauge == "spark") foreach (var gr in groups) foreach (var r in gr.Rows) if (r.Hist != null) r.Gauge = true;
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 
-        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : deco == "cards" ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
+        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : (deco == "cards" || deco == "glass" || deco == "lcd") ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
         float Lead { get { return deco == "divider" ? S(12) : S(4); } }
         float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(6); }
 
@@ -2068,7 +2358,7 @@ namespace UsageMonitor
                 else if (!snapshot) g.Clear(Color.FromArgb(1, 0, 0, 0)); // nearly invisible but still clickable
                 if (hover && !snapshot) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
                 if (chips.Count == 0) { Fonts(); Txt2(g, "Usage Monitor", fText, Lbl, S(10), (h - H(g, fText)) / 2); return bmp; }
-                Color div = T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
+                Color div = themed ? T.Alpha(Theme, 80) : T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
                 float x = Lead;
                 using (var pen = new Pen(div, Math.Max(1f, S(1.1f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
@@ -3027,7 +3317,7 @@ namespace UsageMonitor
         {
             var p = Page("design");
             p.Controls.Add(Head("Design"));
-            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design."));
+            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design.\nTip: right-click the strip and pick Design to switch without opening Settings."));
             var grid = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, MaximumSize = new Size(S(560), 0), Width = S(560), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(4)) };
             foreach (var d in Settings.Designs)
             {
