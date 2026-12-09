@@ -7,7 +7,7 @@ A small Windows taskbar strip for the numbers you actually check:
 - **AI plan limits**: Claude, ChatGPT (via the Codex login) and Gemini (via the Antigravity login). Each shows the 5-hour and weekly limits with time until reset.
 - **Battery power** like HWiNFO: watts now plus the **session average, minimum and maximum**, a **session stopwatch**, and **battery life left** projected from the session average. Reset the session anytime (right-click → Reset). The panel adds voltage, capacity, energy used and min/max/average for everything.
 - **CPU, memory, GPU, disk, network**, plus a Task Manager–style process list with each app's estimated share of battery draw.
-- **GPU temperature and fan speed**, read from the display driver with no admin rights. CPU temperature and motherboard (CPU and case) fans are [optional](#cpu-temperature-and-board-fans) and show *Not available* until set up. All of them can go on the taskbar strip (Settings → Layout).
+- **GPU temperature and fan (%)**, read from the display driver with no admin rights (the fan reading needs an AMD card). CPU temperature and motherboard (CPU and case) fans, shown as one average percentage, are [optional](#cpu-temperature-and-board-fans) and show *Not available* until set up. All of them can go on the taskbar strip (Settings → Layout).
 
 It runs natively on ARM64 (Snapdragon) and x64. It's plain .NET Framework 4.8, so it builds with the C# compiler already in Windows, with nothing to download.
 

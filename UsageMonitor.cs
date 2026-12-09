@@ -73,7 +73,7 @@ namespace UsageMonitor
         // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
-            new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan speed"}, new[]{"boardfan","CPU / case fan speeds"},
+            new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan (%)"}, new[]{"boardfan","CPU / case fans (%)"},
             new[]{"net","Network  ↓ / ↑"},
             new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
@@ -314,6 +314,7 @@ namespace UsageMonitor
             if (double.IsNaN(v) || double.IsInfinity(v)) return "—";
             return v.ToString("F" + dec, CultureInfo.InvariantCulture);
         }
+        public static bool Has(double v) { return !double.IsNaN(v); }
         public static string Pct(double v) { return double.IsNaN(v) ? "—" : v.ToString("F0", CultureInfo.InvariantCulture) + "%"; }
         public static string Rate(double bps)
         {
@@ -444,9 +445,9 @@ namespace UsageMonitor
         const int AdapterPerfData = 62, MaxAdapters = 16;
 
         // Hottest adapter that reports a temperature; both values stay NaN when none does.
-        public static void Read(out double tempC, out double fanRpm)
+        public static void Read(out double tempC)
         {
-            tempC = fanRpm = double.NaN;
+            tempC = double.NaN;
             int step = Marshal.SizeOf(typeof(AdapterInfo)), size = Marshal.SizeOf(typeof(PerfData));
             var list = Marshal.AllocHGlobal(step * MaxAdapters);
             var data = Marshal.AllocHGlobal(size);
@@ -463,12 +464,53 @@ namespace UsageMonitor
                     {
                         var p = (PerfData)Marshal.PtrToStructure(data, typeof(PerfData));
                         double t = p.TempDeciC / 10.0;
-                        if (t > 0 && t < 150 && (double.IsNaN(tempC) || t > tempC)) { tempC = t; fanRpm = p.FanRpm; }
+                        if (t > 0 && t < 150 && (double.IsNaN(tempC) || t > tempC)) tempC = t;
                     }
                     D3DKMTCloseAdapter(ref a.Handle);
                 }
             }
             finally { Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(data); }
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU fan, percent
+    // Windows only reports the GPU fan in RPM; AMD's driver library (installed with the driver) also has percent.
+    static class AmdFan
+    {
+        delegate IntPtr Alloc(int size);
+        static readonly Alloc alloc = size => Marshal.AllocCoTaskMem(size);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Main_Control_Create(Alloc a, int connectedOnly, out IntPtr context);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Adapter_NumberOfAdapters_Get(IntPtr context, out int count);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_New_QueryPMLogData_Get(IntPtr context, int adapter, IntPtr data);
+        const int FanPercentage = 15, Size = 4 + 256 * 8;    // int size, then 256 { int supported; int value; }
+        static IntPtr context, data;
+        static int adapter = -1;
+        static bool unavailable;
+
+        public static double Percent()
+        {
+            if (unavailable) return double.NaN;
+            try
+            {
+                if (data == IntPtr.Zero)
+                {
+                    int count;
+                    if (ADL2_Main_Control_Create(alloc, 1, out context) != 0 || ADL2_Adapter_NumberOfAdapters_Get(context, out count) != 0) { unavailable = true; return double.NaN; }
+                    data = Marshal.AllocHGlobal(Size);
+                    for (int i = 0; i < count && adapter < 0; i++) if (!double.IsNaN(Query(i))) adapter = i;
+                }
+                return adapter < 0 ? double.NaN : Query(adapter);
+            }
+            catch (DllNotFoundException) { unavailable = true; }       // not an AMD GPU
+            catch (EntryPointNotFoundException) { unavailable = true; } // driver too old
+            return double.NaN;
+        }
+
+        static double Query(int index)
+        {
+            for (int k = 0; k < Size; k += 4) Marshal.WriteInt32(data, k, 0);
+            if (ADL2_New_QueryPMLogData_Get(context, index, data) != 0 || Marshal.ReadInt32(data, 4 + FanPercentage * 8) == 0) return double.NaN;
+            return Marshal.ReadInt32(data, 8 + FanPercentage * 8);
         }
     }
 
@@ -478,22 +520,20 @@ namespace UsageMonitor
     {
         static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"UsageMonitorSensor\sensors.txt");
 
-        // cpuTemp stays NaN and fans stays empty when the helper isn't installed or has stopped.
-        public static void Read(out double cpuTemp, out string fans)
+        // both stay NaN when the helper isn't installed or has stopped.
+        public static void Read(out double cpuTemp, out double fanPct)
         {
-            cpuTemp = double.NaN; fans = "";
+            cpuTemp = fanPct = double.NaN;
             var info = new FileInfo(File_);
             if (!info.Exists || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 15) return;
-            var list = new List<string>();
             using (var r = new StreamReader(new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
                 for (string line = r.ReadLine(); line != null; line = r.ReadLine())
                 {
-                    double v;
-                    int bar = line.LastIndexOf('|');
-                    if (line.StartsWith("cpuTemp=") && double.TryParse(line.Substring(8), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) cpuTemp = v;
-                    else if (line.StartsWith("fan=") && bar > 4) list.Add(line.Substring(4, bar - 4) + " " + line.Substring(bar + 1) + " RPM");
+                    int eq = line.IndexOf('='); double v;
+                    if (eq < 1 || !double.TryParse(line.Substring(eq + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) continue;
+                    string key = line.Substring(0, eq);
+                    if (key == "cpuTemp") cpuTemp = v; else if (key == "fanPct") fanPct = v;
                 }
-            fans = string.Join("  ·  ", list);
         }
     }
 
@@ -503,7 +543,7 @@ namespace UsageMonitor
         public readonly object Lock = new object();
         public double Cpu = double.NaN, Ram = double.NaN, RamUsed, RamTotal, Gpu = double.NaN, Disk = double.NaN, DiskR, DiskW, Down, Up;
         public double GpuTemp = double.NaN, GpuFan = double.NaN, CpuTemp = double.NaN;
-        public string BoardFans = "";
+        public double BoardFan = double.NaN;
         public Stat sGpuTemp = new Stat(), sGpuFan = new Stat(), sCpuTemp = new Stat();
         public Ring hGpuTemp = new Ring(300), hGpuFan = new Ring(300), hCpuTemp = new Ring(300);
         public bool HasBattery, OnAC, Charging;
@@ -720,9 +760,10 @@ namespace UsageMonitor
             lastRx = rx; lastTx = tx;
 
             double gpuTemp = double.NaN, gpuFan = double.NaN;
-            try { GpuSensor.Read(out gpuTemp, out gpuFan); } catch { }
-            double cpuTemp = double.NaN; string boardFans = "";
-            try { BoardSensor.Read(out cpuTemp, out boardFans); } catch { }
+            try { GpuSensor.Read(out gpuTemp); } catch { }
+            try { gpuFan = AmdFan.Percent(); } catch { }
+            double cpuTemp = double.NaN, boardFan = double.NaN;
+            try { BoardSensor.Read(out cpuTemp, out boardFan); } catch { }
 
             // battery (same WMI source HWiNFO uses)
             bool has = false, online = false, charging = false;
@@ -762,7 +803,7 @@ namespace UsageMonitor
                     hPow.Add(-RateW);
                 }
                 GpuTemp = gpuTemp; GpuFan = gpuFan;
-                CpuTemp = cpuTemp; BoardFans = boardFans;
+                CpuTemp = cpuTemp; BoardFan = boardFan;
                 sCpuTemp.Add(CpuTemp, dt); hCpuTemp.Add(CpuTemp);
                 sGpuTemp.Add(GpuTemp, dt); sGpuFan.Add(GpuFan, dt); hGpuTemp.Add(GpuTemp); hGpuFan.Add(GpuFan);
                 hCpu.Add(Cpu); hRam.Add(Ram); hGpu.Add(Gpu); hDisk.Add(Disk); hDown.Add(Down); hUp.Add(Up);
@@ -1650,7 +1691,7 @@ namespace UsageMonitor
         class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public string BoardFans = ""; public double CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public double BoardFan, CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
 
         void Fonts()
         {
@@ -1857,9 +1898,9 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 900, BoardFans = "Fan #1 1200 RPM  ·  Fan #2 1400 RPM", Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 30, BoardFan = 45, Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFans = s.BoardFans, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFan = s.BoardFan, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1937,20 +1978,11 @@ namespace UsageMonitor
                             break;
                         }
                     case "gpufan":
-                        single(new Row { Label = "GFAN", Value = double.IsNaN(s.GpuFan) ? "n/a" : F.Num(s.GpuFan, 0) + " rpm", Tmpl = "8888 rpm" });
+                        single(new Row { Label = "GFAN", Value = F.Has(s.GpuFan) ? F.Pct(s.GpuFan) : "n/a", Tmpl = "100%" });
                         break;
                     case "boardfan":
-                        {
-                            if (s.BoardFans.Length == 0) { single(new Row { Label = "FAN", Value = "n/a", Tmpl = "8888 rpm" }); break; }
-                            foreach (var fan in s.BoardFans.Split(new[] { "  ·  " }, StringSplitOptions.None))
-                            {
-                                // "Fan #1 1200 RPM" -> label F1, value 1200 rpm
-                                var w = fan.Split(' '); if (w.Length < 3) continue;
-                                string name = string.Join(" ", w.Take(w.Length - 2)).Replace("Fan #", "F");
-                                single(new Row { Label = name, Value = w[w.Length - 2] + " rpm", Tmpl = "8888 rpm" });
-                            }
-                            break;
-                        }
+                        single(new Row { Label = "FAN", Value = F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : "n/a", Tmpl = "100%" });
+                        break;
                     case "net":
                         {
                             var gr = new Group();
@@ -2506,13 +2538,11 @@ namespace UsageMonitor
                 bool hasCpuTemp = !double.IsNaN(s.CpuTemp);
                 Tile(new Rectangle(p, y, tw, th), "CPU temp", hasCpuTemp ? F.Num(s.CpuTemp, 0) + " °C" : na, "", hasCpuTemp ? s.hCpuTemp.Values() : new double[0], 100, T.M("cpu", T.Dark));
                 Tile(new Rectangle(p + tw + gap, y, tw, th), "GPU temp", hasTemp ? F.Num(s.GpuTemp, 0) + " °C" : na, "", hasTemp ? s.hGpuTemp.Values() : new double[0], 100, T.M("gpu", T.Dark));
-                Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "GPU fan", hasFan ? F.Num(s.GpuFan, 0) + " RPM" : na, hasFan && s.GpuFan == 0 ? "stopped" : "", hasFan ? s.hGpuFan.Values() : new double[0], 0, T.M("gpu", T.Dark));
+                Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "GPU fan", hasFan ? F.Pct(s.GpuFan) : na, hasFan && s.GpuFan == 0 ? "stopped" : "", hasFan ? s.hGpuFan.Values() : new double[0], 100, T.M("gpu", T.Dark));
                 y += th + gap;
                 Draw.Text(g, "CPU / case fans", fLbl, T.Dim, p + S(2), y);
-                // one line per three fans, so a full board doesn't run off the panel
-                var fans = s.BoardFans.Length > 0 ? s.BoardFans.Split(new[] { "  ·  " }, StringSplitOptions.None) : new[] { na };
-                for (int i = 0; i < fans.Length; i += 3, y += S(17))
-                    Draw.TextR(g, string.Join("  ·  ", fans.Skip(i).Take(3)), fSmall, T.Text, W - p - S(2), y);
+                Draw.TextR(g, F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : na, fVal, T.Text, W - p - S(2), y);
+                y += S(17);
 
                 // ---- battery + stats table
                 var since = DateTime.Now - s.ResetAt;
@@ -2533,7 +2563,7 @@ namespace UsageMonitor
                 if (hasTemp)
                 {
                     rows.Add(Tuple.Create("GPU temp", s.sGpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
-                    rows.Add(Tuple.Create("GPU fan", s.sGpuFan, (Func<double, string>)(v => F.Num(v, 0) + " RPM")));
+                    rows.Add(Tuple.Create("GPU fan", s.sGpuFan, (Func<double, string>)(v => F.Pct(v))));
                 }
                 rows.Add(Tuple.Create("Memory", s.sRam,(Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("Download", s.sDown, (Func<double, string>)(v => F.Rate(v))));

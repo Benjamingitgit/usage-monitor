@@ -1,4 +1,4 @@
-// Reads CPU temperature and motherboard fan speeds, which need administrator rights, so that
+// Reads CPU temperature and how hard the motherboard fans are driven (percent), which need administrator rights, so that
 // Usage Monitor itself doesn't have to run elevated. Writes sensors.txt next to this exe, in a
 // folder only administrators can write to; the app only reads it.
 using System;
@@ -43,6 +43,7 @@ static class SensorHelper
             if (tick == 2) Dump(all);
 
             float? package = null, hottest = null;
+            float fanSum = 0; int fanCount = 0;
             var text = new StringBuilder();
             foreach (var s in all)
             {
@@ -54,12 +55,16 @@ static class SensorHelper
                     if (s.Name == "CPU Package") package = v;
                     if (!hottest.HasValue || v > hottest.Value) hottest = v;
                 }
-                // empty headers read 0 RPM, so only spinning fans are listed
+                // empty headers read 0 RPM, so only spinning fans count towards the average
                 else if (s.SensorType == SensorType.Fan && v > 0)
-                    text.Append("fan=").Append(s.Name).Append('|').Append(v.ToString("F0", CultureInfo.InvariantCulture)).Append('\n');
+                {
+                    var control = all.Find(c => c.SensorType == SensorType.Control && c.Hardware == s.Hardware && c.Name == s.Name);
+                    if (control != null && control.Value.HasValue) { fanSum += control.Value.Value; fanCount++; }
+                }
             }
             float? cpu = package ?? hottest;
             if (cpu.HasValue) text.Append("cpuTemp=").Append(cpu.Value.ToString("F1", CultureInfo.InvariantCulture)).Append('\n');
+            if (fanCount > 0) text.Append("fanPct=").Append((fanSum / fanCount).ToString("F0", CultureInfo.InvariantCulture)).Append('\n');
             try { File.WriteAllText(file, text.ToString()); } catch (IOException) { }
             Thread.Sleep(2000);
         }
@@ -77,7 +82,7 @@ static class SensorHelper
     {
         var text = new StringBuilder();
         foreach (var s in all)
-            if (s.SensorType == SensorType.Temperature || s.SensorType == SensorType.Fan)
+            if (s.SensorType == SensorType.Temperature || s.SensorType == SensorType.Fan || s.SensorType == SensorType.Control)
                 text.AppendLine(s.Hardware.Name + " | " + s.SensorType + " | " + s.Name + " | " + s.Value);
         File.WriteAllText(Path.Combine(Dir, "found.txt"), text.ToString());
     }
