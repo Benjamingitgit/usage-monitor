@@ -19,6 +19,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Usage Monitor")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
@@ -31,18 +32,32 @@ namespace UsageMonitor
         public static Settings Cfg;
         public static Sampler Sys;
         public static ClaudeMon Claude;
+        public static Peripherals Devices;
         public static float Scale = 1f;
         public static string SnapshotDir;
         public const string AppName = "Usage Monitor";
 
+        public static EventWaitHandle ShowRequest;
+
         [STAThread]
         static void Main(string[] args)
         {
+            // Claude Code session logs can sit deeper than MAX_PATH (260); allow \\?\ long paths.
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             if (args.Length > 0 && args[0] == "--purge-memory") { Environment.Exit(MemoryTool.Purge()); return; }
+            if (args.Length > 2 && args[0] == "--apply-profile") { Environment.Exit(Profiles.ApplyElevated(args[1], args[2])); return; }
+            if (args.Length > 1 && args[0] == "--check-profiles") { Environment.Exit(Profiles.Check(args[1])); return; }
+            if (args.Length > 1 && args[0] == "--gpu-status") { Environment.Exit(GpuProfiles.Status(args[1])); return; }
+            if (args.Length > 1 && args[0] == "--gpu-read") { Environment.Exit(GpuProfiles.ChildRead(args[1])); return; }
+            if (args.Length > 2 && args[0] == "--gpu-apply") { Environment.Exit(GpuProfiles.ChildApply(args[1], args[2])); return; }
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
             var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
-            if (!created) return;
+            // opening the app again (say from a pinned taskbar icon) shows the running one's panel
+            var show = new EventWaitHandle(false, EventResetMode.AutoReset, SnapshotDir != null ? "UsageMonitor_SnapShow" : "UsageMonitor_Show");
+            if (!created) { Native.AllowSetForegroundWindow(-1); show.Set(); return; }
+            ShowRequest = show;
             try { Native.SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
@@ -52,8 +67,9 @@ namespace UsageMonitor
             Cfg = Settings.Load();
             Sys = new Sampler(); Sys.Start();
             Claude = new ClaudeMon(); Claude.Start();
+            Devices = new Peripherals(); Devices.Start();
             Application.Run(new BarForm());
-            Sys.Stop(); Claude.Stop();
+            Sys.Stop(); Claude.Stop(); Devices.Stop();
             GC.KeepAlive(mtx);
         }
         public static int S(float v) { return (int)Math.Round(v * Scale); }
@@ -65,8 +81,10 @@ namespace UsageMonitor
         // every module the strip can show (id, name in Settings)
         public static readonly string[][] Catalog = {
             new[]{"cpu","CPU usage"}, new[]{"ram","Memory"}, new[]{"gpu","GPU"}, new[]{"disk","Disk activity"},
+            new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan (%)"}, new[]{"boardfan","CPU / case fans (%)"},
             new[]{"net","Network  ↓ / ↑"},
             new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
+            new[]{"mouse","Mouse battery"}, new[]{"kbd","Keyboard battery"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
             new[]{"claude","Claude"}, new[]{"codex","ChatGPT / Codex"}, new[]{"gemini","Gemini (Antigravity)"} };
 
@@ -77,12 +95,23 @@ namespace UsageMonitor
             new[]{"rings","Rings","Small circular gauges"},
             new[]{"dots","Dots","Five-dot meters"},
             new[]{"cards","Cards","Each group on its own soft tile"},
-            new[]{"minimal","Minimal","Numbers only, nothing else"} };
+            new[]{"minimal","Minimal","Numbers only, nothing else"},
+            new[]{"neon","Neon","Glowing light bars, like a night city"},
+            new[]{"terminal","Terminal","Text-mode bars in green monospace"},
+            new[]{"spark","Sparklines","Tiny live graphs of the last minute"},
+            new[]{"dial","Dials","Half-circle speedometers with a needle"},
+            new[]{"eq","Equalizer","Rising bars that warm up as they fill"},
+            new[]{"glass","Glass","Frosted capsules with glossy bars"},
+            new[]{"badges","Badges","Each number on a chip tinted by load"},
+            new[]{"spectrum","Spectrum","Live graphs and scales, blue to red"},
+            new[]{"lcd","LCD","Amber calculator screen with ghost digits"},
+            new[]{"underline","Underline","Big numbers, live graphs, level lines"} };
 
-        public List<string> Bar = new List<string> { "cpu", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "mouse", "kbd", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
+        public string ScreenName = "";          // empty = the main screen
         public bool Pill = false;
         public bool ClaudePlan = false, CodexPlan = false, GeminiPlan = false, ClaudeLocal = true;
         public bool Group = true;
@@ -121,21 +150,21 @@ namespace UsageMonitor
         {
             return new[] {
                 "bar=" + string.Join(",", Bar), "order=" + string.Join(",", FullOrder()),
-                "interval=" + Interval, "offsetx=" + OffsetX, "pill=" + B(Pill),
+                "interval=" + Interval, "offsetx=" + OffsetX, "screen=" + ScreenName, "pill=" + B(Pill),
                 "claudeplan=" + B(ClaudePlan), "codexplan=" + B(CodexPlan), "geminiplan=" + B(GeminiPlan), "claudelocal=" + B(ClaudeLocal),
                 "group=" + B(Group), "hidefullscreen=" + B(HideFullscreen),
                 "design=" + Design, "colormode=" + ColorMode, "textsize=" + TextSize, "sysgauges=" + B(SysGauges),
                 "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs,
                 "gaugepct=" + GaugePct, "gappct=" + GapPct, "linepct=" + LinePct,
                 "cardh=" + CardH, "cardpad=" + CardPad, "cardradius=" + CardRadius, "cardalpha=" + CardAlpha, "cardborder=" + B(CardBorder),
-                "ver=2" };
+                "ver=4" };
         }
         static string B(bool b) { return b ? "1" : "0"; }
 
         public static Settings FromLines(IEnumerable<string> lines)
         {
             var s = new Settings();
-            bool sawVer = false;
+            int ver = 1;
             foreach (var line in lines)
             {
                 int i = line.IndexOf('='); if (i < 1) continue;
@@ -147,6 +176,7 @@ namespace UsageMonitor
                     case "bar": s.Bar = list(); break;
                     case "order": s.Order = list(); break;
                     case "interval": int.TryParse(v, out s.Interval); break;
+                    case "screen": s.ScreenName = v; break;
                     case "offsetx": int.TryParse(v, out s.OffsetX); break;
                     case "pill": s.Pill = b; break;
                     case "claudeplan": s.ClaudePlan = b; break;
@@ -171,16 +201,37 @@ namespace UsageMonitor
                     case "cardradius": int.TryParse(v, out s.CardRadius); break;
                     case "cardalpha": int.TryParse(v, out s.CardAlpha); break;
                     case "cardborder": s.CardBorder = b; break;
-                    case "ver": sawVer = true; break;
+                    case "ver": int.TryParse(v, out ver); break;
                 }
             }
-            if (!sawVer)
+            if (ver < 2)
             {
                 // version 2 added session power stats; put them right after "power" for people upgrading
                 foreach (var lst in new[] { s.Bar, s.Order })
                 {
                     int i = lst.IndexOf("power");
                     if (i >= 0 && !lst.Contains("pavg")) { lst.Insert(i + 1, "session"); lst.Insert(i + 1, "pavg"); }
+                }
+            }
+            if (ver < 3)
+            {
+                // version 3 added temperatures and fans; switch them on, next to GPU / CPU
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    if (lst.Count == 0 || lst.Contains("cputemp")) continue;
+                    // a hidden GPU item may sit at the far end, where the strip drops items first
+                    int i = lst.IndexOf(s.Bar.Contains("gpu") ? "gpu" : "cpu");
+                    lst.InsertRange(i + 1, new[] { "cputemp", "gputemp", "gpufan", "boardfan" });
+                }
+            }
+            if (ver < 4)
+            {
+                // version 4 added mouse and keyboard batteries; switch them on, after memory
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    if (lst.Count == 0 || lst.Contains("mouse")) continue;
+                    int i = lst.IndexOf("ram");
+                    lst.InsertRange(i < 0 ? lst.Count : i + 1, new[] { "mouse", "kbd" });
                 }
             }
             s.GaugePct = Math.Max(40, Math.Min(250, s.GaugePct)); s.GapPct = Math.Max(30, Math.Min(250, s.GapPct)); s.LinePct = Math.Max(80, Math.Min(140, s.LinePct));
@@ -263,7 +314,12 @@ namespace UsageMonitor
             if (double.IsNaN(v)) return normal;
             return v >= hot ? Red : v >= warn ? Amber : normal;
         }
-        public static Color Alpha(Color c, int a) { return Color.FromArgb(a, c.R, c.G, c.B); }
+        public static Color Alpha(Color c, int a) { return Color.FromArgb(Math.Max(0, Math.Min(255, a)), c.R, c.G, c.B); }
+        public static Color Mix(Color a, Color b, double t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
         // one colour per metric, shared by the taskbar strip and the panel
         public static Color M(string id, bool dark)
         {
@@ -292,6 +348,7 @@ namespace UsageMonitor
             if (double.IsNaN(v) || double.IsInfinity(v)) return "—";
             return v.ToString("F" + dec, CultureInfo.InvariantCulture);
         }
+        public static bool Has(double v) { return !double.IsNaN(v); }
         public static string Pct(double v) { return double.IsNaN(v) ? "—" : v.ToString("F0", CultureInfo.InvariantCulture) + "%"; }
         public static string Rate(double bps)
         {
@@ -335,6 +392,10 @@ namespace UsageMonitor
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out int processId);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
@@ -407,11 +468,121 @@ namespace UsageMonitor
         }
     }
 
+    // ------------------------------------------------------------------ GPU temperature and fan
+    // Asks the display driver, as Task Manager does. Needs no admin rights or extra library.
+    static class GpuSensor
+    {
+        [StructLayout(LayoutKind.Sequential)] struct AdapterInfo { public uint Handle; public uint LuidLow; public int LuidHigh; public uint Sources; public int PresentRegions; }
+        [StructLayout(LayoutKind.Sequential)] struct EnumAdapters { public uint Count; public IntPtr Adapters; }
+        [StructLayout(LayoutKind.Sequential)] struct Query { public uint Handle; public int Type; public IntPtr Data; public uint Size; }
+        [StructLayout(LayoutKind.Sequential)] struct PerfData { public uint PhysicalAdapter; public ulong MemFreq, MaxMemFreq, MaxMemFreqOC, MemBandwidth, PcieBandwidth; public uint FanRpm, Power, TempDeciC; public byte PowerStateOverride; }
+        [DllImport("gdi32.dll")] static extern int D3DKMTEnumAdapters2(ref EnumAdapters e);
+        [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref Query q);
+        [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref uint handle);
+        const int AdapterPerfData = 62, MaxAdapters = 16;
+
+        // Hottest adapter that reports a temperature; both values stay NaN when none does.
+        public static void Read(out double tempC)
+        {
+            tempC = double.NaN;
+            int step = Marshal.SizeOf(typeof(AdapterInfo)), size = Marshal.SizeOf(typeof(PerfData));
+            var list = Marshal.AllocHGlobal(step * MaxAdapters);
+            var data = Marshal.AllocHGlobal(size);
+            try
+            {
+                var e = new EnumAdapters { Count = MaxAdapters, Adapters = list };
+                if (D3DKMTEnumAdapters2(ref e) != 0) return;
+                for (int i = 0; i < e.Count; i++)
+                {
+                    var a = (AdapterInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * step), typeof(AdapterInfo));
+                    Marshal.StructureToPtr(new PerfData(), data, false);
+                    var q = new Query { Handle = a.Handle, Type = AdapterPerfData, Data = data, Size = (uint)size };
+                    if (D3DKMTQueryAdapterInfo(ref q) == 0)
+                    {
+                        var p = (PerfData)Marshal.PtrToStructure(data, typeof(PerfData));
+                        double t = p.TempDeciC / 10.0;
+                        if (t > 0 && t < 150 && (double.IsNaN(tempC) || t > tempC)) tempC = t;
+                    }
+                    D3DKMTCloseAdapter(ref a.Handle);
+                }
+            }
+            finally { Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(data); }
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU fan, percent
+    // Windows only reports the GPU fan in RPM; AMD's driver library (installed with the driver) also has percent.
+    static class AmdFan
+    {
+        delegate IntPtr Alloc(int size);
+        static readonly Alloc alloc = size => Marshal.AllocCoTaskMem(size);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Main_Control_Create(Alloc a, int connectedOnly, out IntPtr context);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Adapter_NumberOfAdapters_Get(IntPtr context, out int count);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_New_QueryPMLogData_Get(IntPtr context, int adapter, IntPtr data);
+        const int FanPercentage = 15, Size = 4 + 256 * 8;    // int size, then 256 { int supported; int value; }
+        static IntPtr context, data;
+        static int adapter = -1;
+        static bool unavailable;
+
+        public static double Percent()
+        {
+            if (unavailable) return double.NaN;
+            try
+            {
+                if (data == IntPtr.Zero)
+                {
+                    int count;
+                    if (ADL2_Main_Control_Create(alloc, 1, out context) != 0 || ADL2_Adapter_NumberOfAdapters_Get(context, out count) != 0) { unavailable = true; return double.NaN; }
+                    data = Marshal.AllocHGlobal(Size);
+                    for (int i = 0; i < count && adapter < 0; i++) if (!double.IsNaN(Query(i))) adapter = i;
+                }
+                return adapter < 0 ? double.NaN : Query(adapter);
+            }
+            catch (DllNotFoundException) { unavailable = true; }       // not an AMD GPU
+            catch (EntryPointNotFoundException) { unavailable = true; } // driver too old
+            return double.NaN;
+        }
+
+        static double Query(int index)
+        {
+            for (int k = 0; k < Size; k += 4) Marshal.WriteInt32(data, k, 0);
+            if (ADL2_New_QueryPMLogData_Get(context, index, data) != 0 || Marshal.ReadInt32(data, 4 + FanPercentage * 8) == 0) return double.NaN;
+            return Marshal.ReadInt32(data, 8 + FanPercentage * 8);
+        }
+    }
+
+    // ------------------------------------------------------------------ CPU temperature and board fans
+    // Written by the optional elevated helper (install-sensors.ps1); nothing here needs admin.
+    static class BoardSensor
+    {
+        static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"UsageMonitorSensor\sensors.txt");
+
+        // both stay NaN when the helper isn't installed or has stopped.
+        public static void Read(out double cpuTemp, out double fanPct)
+        {
+            cpuTemp = fanPct = double.NaN;
+            var info = new FileInfo(File_);
+            if (!info.Exists || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 15) return;
+            using (var r = new StreamReader(new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                for (string line = r.ReadLine(); line != null; line = r.ReadLine())
+                {
+                    int eq = line.IndexOf('='); double v;
+                    if (eq < 1 || !double.TryParse(line.Substring(eq + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) continue;
+                    string key = line.Substring(0, eq);
+                    if (key == "cpuTemp") cpuTemp = v; else if (key == "fanPct") fanPct = v;
+                }
+        }
+    }
+
     // ------------------------------------------------------------------ system sampler
     class Sampler
     {
         public readonly object Lock = new object();
         public double Cpu = double.NaN, Ram = double.NaN, RamUsed, RamTotal, Gpu = double.NaN, Disk = double.NaN, DiskR, DiskW, Down, Up;
+        public double GpuTemp = double.NaN, GpuFan = double.NaN, CpuTemp = double.NaN;
+        public double BoardFan = double.NaN;
+        public Stat sGpuTemp = new Stat(), sGpuFan = new Stat(), sCpuTemp = new Stat();
+        public Ring hGpuTemp = new Ring(300), hGpuFan = new Ring(300), hCpuTemp = new Ring(300);
         public bool HasBattery, OnAC, Charging;
         public double RateW = double.NaN, Volt = double.NaN, RemainWh = double.NaN, FullWh = double.NaN, DesignWh = double.NaN, Level = double.NaN;
         public Stat sRate = new Stat(), sVolt = new Stat(), sRemain = new Stat(), sLevel = new Stat(), sCpu = new Stat(), sGpu = new Stat(), sRam = new Stat(), sDown = new Stat(), sUp = new Stat();
@@ -441,7 +612,7 @@ namespace UsageMonitor
         {
             lock (Lock)
             {
-                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp }) s.Reset();
+                foreach (var s in new[] { sRate, sVolt, sRemain, sLevel, sCpu, sGpu, sRam, sDown, sUp, sGpuTemp, sGpuFan, sCpuTemp }) s.Reset();
                 ResetAt = DateTime.Now; DrawnWh = ChargedWh = 0; hPow.Clear();
             }
         }
@@ -489,6 +660,7 @@ namespace UsageMonitor
 
         void BatteryStatic()
         {
+            if ((SystemInformation.PowerStatus.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0) return;
             double full = 0, design = 0;
             using (var s = new ManagementObjectSearcher(@"root\wmi", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity"))
                 foreach (ManagementObject o in s.Get()) using (o) full += U(o["FullChargedCapacity"]);
@@ -625,6 +797,12 @@ namespace UsageMonitor
             double up = (lastTx >= 0 && dt > 0) ? Math.Max(0, (tx - lastTx) / dt) : 0;
             lastRx = rx; lastTx = tx;
 
+            double gpuTemp = double.NaN, gpuFan = double.NaN;
+            try { GpuSensor.Read(out gpuTemp); } catch { }
+            try { gpuFan = AmdFan.Percent(); } catch { }
+            double cpuTemp = double.NaN, boardFan = double.NaN;
+            try { BoardSensor.Read(out cpuTemp, out boardFan); } catch { }
+
             // battery (same WMI source HWiNFO uses)
             bool has = false, online = false, charging = false;
             double cr = 0, dis = 0, volt = 0, rem = 0; int nb = 0;
@@ -662,9 +840,235 @@ namespace UsageMonitor
                     if (dt > 0) { if (RateW < 0) { DrawnWh += -RateW * dt / 3600; DrawnAll += -RateW * dt / 3600; } else { ChargedWh += RateW * dt / 3600; ChargedAll += RateW * dt / 3600; } }
                     hPow.Add(-RateW);
                 }
+                GpuTemp = gpuTemp; GpuFan = gpuFan;
+                CpuTemp = cpuTemp; BoardFan = boardFan;
+                sCpuTemp.Add(CpuTemp, dt); hCpuTemp.Add(CpuTemp);
+                sGpuTemp.Add(GpuTemp, dt); sGpuFan.Add(GpuFan, dt); hGpuTemp.Add(GpuTemp); hGpuFan.Add(GpuFan);
                 hCpu.Add(Cpu); hRam.Add(Ram); hGpu.Add(Gpu); hDisk.Add(Disk); hDown.Add(Down); hUp.Add(Up);
             }
         }
+    }
+
+    // ------------------------------------------------------------------ mouse and keyboard batteries
+    // Both are asked directly over their USB receivers (read-only HID requests, no vendor app needed):
+    // Logitech devices with HID++ 2.0 "unified battery", and mice on Compx receivers (vendor 3554,
+    // e.g. QPAD Mark Model 5) with that chip's battery command.
+    class Peripheral
+    {
+        public string Id, Name, Short;
+        public double RatedHours;              // maker's "up to" figure, used until the drain has been measured
+        public int Level = -1;                 // percent, -1 = never read
+        public bool Charging;
+        public double Volts = double.NaN;
+        public DateTime Seen = DateTime.MinValue;
+        public double Hours, Drop;             // measured use: hours awake and percent spent in them
+        double pending; int anchor = -1; bool stepSeen; DateTime last = DateTime.MinValue;
+
+        public bool Fresh { get { return Level >= 0 && (DateTime.Now - Seen).TotalMinutes < 10; } }
+        public bool Measured { get { return Drop >= 3 && Hours > 0; } }
+        public double HoursLeft { get { return Level < 0 ? double.NaN : Measured ? Level * Hours / Drop : Level * RatedHours / 100; } }
+        public string Left
+        {
+            get
+            {
+                double h = HoursLeft;
+                if (double.IsNaN(h)) return "—";
+                string t = h >= 72 ? (int)Math.Round(h / 24) + "d" : (int)Math.Round(h) + "h";
+                return Measured ? t : "~" + t;
+            }
+        }
+
+        // Counts only time the device answered without a long break, from one percent step to the next.
+        public void Add(int level, bool charging, DateTime now)
+        {
+            double gap = (now - last).TotalHours;
+            last = now; Level = level; Charging = charging; Seen = now;
+            if (charging || anchor < 0 || gap > 0.1 || level > anchor + 2) { anchor = charging ? -1 : level; pending = 0; stepSeen = false; return; }
+            pending += gap;
+            if (level >= anchor) return;
+            // the first step after a break started somewhere inside a percent, so it isn't counted
+            if (stepSeen) { Hours += pending; Drop += anchor - level; }
+            stepSeen = true; anchor = level; pending = 0;
+            if (Drop > 60) { Drop /= 2; Hours /= 2; }   // lean towards recent habits
+        }
+    }
+
+    class Peripherals
+    {
+        public readonly object Lock = new object();
+        public readonly Peripheral Mouse = new Peripheral { Id = "mouse", Name = "Mouse", Short = "MSE", RatedHours = 88 };
+        public readonly Peripheral Keyboard = new Peripheral { Id = "kbd", Name = "Keyboard", Short = "KBD", RatedHours = 42 };
+        Thread th; volatile bool stop; readonly AutoResetEvent wake = new AutoResetEvent(false);
+        static string FilePath { get { return Path.Combine(Settings.Dir, "peripherals.ini"); } }
+
+        public void Start() { Load(); th = new Thread(Run) { IsBackground = true, Name = "peripherals" }; th.Start(); }
+        public void Stop() { stop = true; wake.Set(); }
+
+        void Run()
+        {
+            while (!stop)
+            {
+                bool mouse = false, kbd = false;
+                try { mouse = ReadMouse(); } catch (Exception ex) { Sampler.Log("mouse battery: " + ex.Message); }
+                try { kbd = ReadKeyboard(); } catch (Exception ex) { Sampler.Log("keyboard battery: " + ex.Message); }
+                if (mouse || kbd) Save();
+                wake.WaitOne(mouse && kbd ? 60000 : 20000);
+            }
+        }
+
+        void Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                foreach (var line in File.ReadAllLines(FilePath))
+                {
+                    var a = line.Split(new[] { '=', ',' });
+                    var p = a[0] == "mouse" ? Mouse : a[0] == "kbd" ? Keyboard : null;
+                    if (p == null || a.Length < 5) continue;
+                    var c = CultureInfo.InvariantCulture;
+                    p.Level = int.Parse(a[1], c); p.Hours = double.Parse(a[2], c); p.Drop = double.Parse(a[3], c);
+                    p.Seen = new DateTime(long.Parse(a[4], c));
+                }
+            }
+            catch (Exception ex) { Sampler.Log("peripherals load: " + ex.Message); }
+        }
+
+        void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                lock (Lock) File.WriteAllLines(FilePath, new[] { Mouse, Keyboard }.Select(p => string.Format(CultureInfo.InvariantCulture, "{0}={1},{2},{3},{4}", p.Id, p.Level, p.Hours, p.Drop, p.Seen.Ticks)));
+            }
+            catch { }
+        }
+
+        bool ReadMouse()
+        {
+            foreach (var path in Hid.Find("vid_3554", 0xFF02, 2, 17))
+                using (var d = new Hid(path, 17))
+                {
+                    var r = d.Ask(Compx(4), x => x[0] == 8 && x[1] == 4, 700);
+                    // r[5] = 2 data bytes, r[6] = percent, r[7] = charging, r[8..9] = millivolts
+                    if (r == null || r[2] != 0 || r[6] > 100 || r[6] == 0) continue;
+                    lock (Lock) { Mouse.Add(r[6], r[7] != 0, DateTime.Now); Mouse.Volts = (r[8] << 8 | r[9]) / 1000.0; }
+                    return true;
+                }
+            return false;
+        }
+
+        static byte[] Compx(byte command)
+        {
+            var m = new byte[17]; m[0] = 8; m[1] = command;
+            m[16] = (byte)(0x55 - m.Take(16).Sum(b => b));
+            return m;
+        }
+
+        const byte Swid = 0x07;   // tags our HID++ replies, so G HUB's traffic isn't mistaken for them
+
+        bool ReadKeyboard()
+        {
+            foreach (var path in Hid.Find("vid_046d", 0xFF00, 2, 20))
+                using (var d = new Hid(path, 20))
+                    for (byte dev = 1; dev <= 2; dev++)   // slot on the receiver
+                    {
+                        // ask where the unified battery feature (0x1004) sits, then read its status
+                        var f = HidPP(d, dev, 0x00, 0x00, 0x10, 0x04);
+                        if (f == null || f[4] == 0) continue;
+                        var s = HidPP(d, dev, f[4], 0x10);
+                        if (s == null || s[4] == 0 || s[4] > 100) continue;
+                        lock (Lock) Keyboard.Add(s[4], s[6] == 1 || s[6] == 2, DateTime.Now);
+                        return true;
+                    }
+            return false;
+        }
+
+        static byte[] HidPP(Hid d, byte dev, byte feature, byte function, params byte[] args)
+        {
+            var m = new byte[20]; m[0] = 0x11; m[1] = dev; m[2] = feature; m[3] = (byte)(function | Swid);
+            Array.Copy(args, 0, m, 4, args.Length);
+            return d.Ask(m, x => x[0] == 0x11 && x[1] == dev && x[2] == feature && x[3] == m[3], 700);
+        }
+    }
+
+    // one HID collection, opened shared so the vendor's own app keeps working
+    sealed class Hid : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)] struct IfData { public int Size; public Guid Class; public int Flags; public IntPtr Reserved; }
+        [StructLayout(LayoutKind.Sequential)] struct Caps { public ushort Usage, UsagePage, InLen, OutLen, FeatLen; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 27)] public ushort[] Rest; }
+        [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid g);
+        [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr p);
+        [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr p);
+        [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr p, out Caps c);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int flags);
+        [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr dev, ref Guid g, int i, ref IfData d);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref IfData d, IntPtr detail, int size, out int need, IntPtr info);
+        [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle CreateFile(string n, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr t);
+
+        static SafeFileHandle Open(string path, uint access) { return CreateFile(path, access, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero); }
+
+        public static List<string> Find(string vendor, int usagePage, int usage, int outLen)
+        {
+            var res = new List<string>();
+            Guid g; HidD_GetHidGuid(out g);
+            var set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);   // present, device interfaces
+            if (set == new IntPtr(-1)) return res;
+            try
+            {
+                var d = new IfData(); d.Size = Marshal.SizeOf(typeof(IfData));
+                for (int i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref d); i++)
+                {
+                    int need; SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out need, IntPtr.Zero);
+                    var buf = Marshal.AllocHGlobal(need);
+                    try
+                    {
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        if (!SetupDiGetDeviceInterfaceDetail(set, ref d, buf, need, out need, IntPtr.Zero)) continue;
+                        string path = Marshal.PtrToStringUni(IntPtr.Add(buf, 4));
+                        if (path.IndexOf(vendor, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        using (var h = Open(path, 0))
+                        {
+                            IntPtr pp; if (h.IsInvalid || !HidD_GetPreparsedData(h, out pp)) continue;
+                            Caps c; HidP_GetCaps(pp, out c); HidD_FreePreparsedData(pp);
+                            if (c.UsagePage == usagePage && c.Usage == usage && c.OutLen == outLen) res.Add(path);
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            return res;
+        }
+
+        readonly FileStream fs; readonly int len; byte[] buffer; IAsyncResult reading;
+
+        public Hid(string path, int reportLength)
+        {
+            len = reportLength;
+            var h = Open(path, 0xC0000000);
+            if (h.IsInvalid) throw new IOException("can't open the device");
+            fs = new FileStream(h, FileAccess.ReadWrite, len, true);
+        }
+
+        // sends one report and waits for the reply that matches; null if the device stays quiet
+        public byte[] Ask(byte[] message, Func<byte[], bool> isReply, int ms)
+        {
+            if (reading == null) { buffer = new byte[len]; reading = fs.BeginRead(buffer, 0, len, null, null); }
+            fs.Write(message, 0, message.Length); fs.Flush();
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (!reading.AsyncWaitHandle.WaitOne(Math.Max(1, ms - (int)sw.ElapsedMilliseconds))) break;
+                int n = fs.EndRead(reading); var got = buffer;
+                buffer = new byte[len]; reading = fs.BeginRead(buffer, 0, len, null, null);
+                if (n > 0 && isReply(got)) return got;
+            }
+            return null;
+        }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
     }
 
     // ------------------------------------------------------------------ Claude usage
@@ -706,6 +1110,9 @@ namespace UsageMonitor
             while (!stop)
             {
                 var now = DateTime.Now;
+                // a new login (Claude Code ran, or you signed in again): read the limits right away
+                var cw = File.GetLastWriteTimeUtc(Path.Combine(Home, ".claude", ".credentials.json"));
+                if (cw != credSeen) { credSeen = cw; lastPlanTry = DateTime.MinValue; }
                 if (Program.Cfg.ClaudePlan && (forcePlan || (now - lastPlanTry).TotalSeconds > 180) && now > planBackoffUntil)
                 {
                     forcePlan = false; lastPlanTry = now;
@@ -732,7 +1139,47 @@ namespace UsageMonitor
 
         static string Home { get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } }
 
-        void FetchPlan()
+        // Claude Code's login token lasts a few hours, so after a night off it has expired until Claude Code
+        // next runs. Its own "/usage" command renews it without sending anything to a model.
+        DateTime lastRenew = DateTime.MinValue, credSeen = DateTime.MinValue;
+
+        bool RenewClaudeLogin()
+        {
+            if ((DateTime.Now - lastRenew).TotalMinutes < 10) return false;
+            string exe = Path.Combine(Home, ".local", "bin", "claude.exe");
+            string npm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm", "claude.cmd");
+            const string args = "-p \"/usage\" --output-format json --no-session-persistence";
+            ProcessStartInfo psi;
+            if (File.Exists(exe)) psi = new ProcessStartInfo(exe, args);
+            else if (File.Exists(npm)) psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"\"" + npm + "\" " + args + "\"");
+            else return false;
+            lastRenew = DateTime.Now;
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = psi.RedirectStandardOutput = psi.RedirectStandardError = true;
+            Directory.CreateDirectory(Settings.Dir); psi.WorkingDirectory = Settings.Dir;
+            // don't inherit another session's login or endpoint
+            foreach (var k in psi.EnvironmentVariables.Keys.Cast<string>().ToList())
+                if (k.StartsWith("claude", StringComparison.OrdinalIgnoreCase) || k.StartsWith("anthropic", StringComparison.OrdinalIgnoreCase)) psi.EnvironmentVariables.Remove(k);
+            try
+            {
+                using (var p = Process.Start(psi))
+                {
+                    p.StandardInput.Close();
+                    p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } Sampler.Log("claude login renewal timed out"); return false; }
+                    Sampler.Log("claude login renewal: exit " + p.ExitCode);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex) { Sampler.Log("claude login renewal: " + ex.Message); return false; }
+        }
+
+        // no network yet (just after sign-in): try again in 20 s instead of 3 minutes
+        static DateTime SoonAgain { get { return DateTime.Now.AddSeconds(-160); } }
+
+        void FetchPlan() { FetchPlan(true); }
+
+        void FetchPlan(bool mayRenew)
         {
             string cred = Path.Combine(Home, ".claude", ".credentials.json");
             if (!File.Exists(cred)) { lock (Lock) PlanStatus = "No Claude Code login found on this PC."; return; }
@@ -745,7 +1192,10 @@ namespace UsageMonitor
             {
                 long exp = Convert.ToInt64(o["expiresAt"]);
                 if (DateTimeOffset.FromUnixTimeMilliseconds(exp) < DateTimeOffset.UtcNow)
-                { lock (Lock) PlanStatus = "Login expired — open Claude Code once to refresh it."; return; }
+                {
+                    if (mayRenew && RenewClaudeLogin()) { FetchPlan(false); return; }
+                    lock (Lock) PlanStatus = "Login expired — open Claude Code once to refresh it."; return;
+                }
             }
             var req = (HttpWebRequest)WebRequest.Create("https://api.anthropic.com/api/oauth/usage");
             req.Headers["Authorization"] = "Bearer " + tok;
@@ -761,6 +1211,8 @@ namespace UsageMonitor
             {
                 var r = ex.Response as HttpWebResponse;
                 int code = r == null ? 0 : (int)r.StatusCode;
+                if (code == 401 && mayRenew && RenewClaudeLogin()) { FetchPlan(false); return; }
+                if (r == null) lastPlanTry = SoonAgain;
                 string msg = code == 401 ? "Login rejected — open Claude Code to refresh it."
                            : code == 429 ? "Rate limited — will retry in a few minutes."
                            : "Couldn't reach Anthropic: " + ex.Message;
@@ -813,6 +1265,7 @@ namespace UsageMonitor
             catch (WebException ex)
             {
                 var r = ex.Response as HttpWebResponse; int code = r == null ? 0 : (int)r.StatusCode;
+                if (r == null) lastCodexTry = SoonAgain;
                 string msg = code == 401 || code == 403 ? "Codex login expired — open Codex once to refresh it."
                            : code == 429 ? "Rate limited — will retry in a few minutes." : "Couldn't reach ChatGPT: " + ex.Message;
                 if (code == 429) codexBackoffUntil = DateTime.Now.AddMinutes(5);
@@ -1011,6 +1464,9 @@ namespace UsageMonitor
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Home
             };
+            // agy's own update check spawns a separate updater with a visible console window (it popped up
+            // every few minutes). Only "true" is accepted; agy still updates itself when you use it directly.
+            psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
             using (var p = Process.Start(psi))
             {
                 var outTask = p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync();
@@ -1204,6 +1660,7 @@ namespace UsageMonitor
         {
             string dir = Path.Combine(Home, ".claude", "projects");
             if (!Directory.Exists(dir)) { lock (Lock) LocalStatus = "No Claude Code history on this PC."; return; }
+            if (!dir.StartsWith(@"\\")) dir = @"\\?\" + dir;   // session folders can exceed MAX_PATH
             var now = DateTime.Now;
             var cutoff = now.Date < now.AddHours(-5) ? now.Date : now.AddHours(-5);
             foreach (var f in Directory.EnumerateFiles(dir, "*.jsonl", SearchOption.AllDirectories))
@@ -1290,9 +1747,8 @@ namespace UsageMonitor
         {
             using (var p = Round(r, rad)) using (var b = new SolidBrush(c)) g.FillPath(b, p);
         }
-        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        static List<PointF> SparkPoints(RectangleF r, double[] v, double scale)
         {
-            if (v == null || v.Length < 2) return;
             double max = scale > 0 ? scale : Math.Max(1, v.Max() * 1.15);
             var pts = new List<PointF>();
             float step = r.Width / (Math.Max(v.Length, 60) - 1);
@@ -1302,10 +1758,34 @@ namespace UsageMonitor
                 double f = Math.Max(0, Math.Min(1, v[i] / max));
                 pts.Add(new PointF(x0 + i * step, (float)(r.Bottom - f * r.Height)));
             }
+            return pts;
+        }
+        public static void Spark(Graphics g, RectangleF r, double[] v, double scale, Color c)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
             var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
             var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var b = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2), T.Alpha(c, 110), T.Alpha(c, 0), 90f)) g.FillPolygon(b, area.ToArray());
             using (var p = new Pen(c, Math.Max(1f, Program.S(1.4f)))) g.DrawLines(p, pts.ToArray());
+            g.SmoothingMode = old;
+        }
+        // a sparkline coloured by height: cols[0] at the bottom of the box, the last colour at the top
+        public static void SparkGrad(Graphics g, RectangleF r, double[] v, double scale, Color[] cols, float[] pos)
+        {
+            if (v == null || v.Length < 2) return;
+            var pts = SparkPoints(r, v, scale);
+            var area = new List<PointF>(pts); area.Add(new PointF(pts[pts.Count - 1].X, r.Bottom)); area.Add(new PointF(pts[0].X, r.Bottom));
+            var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2);
+            // angle 270: the first colour sits at the bottom, the last at the top
+            using (var b = new LinearGradientBrush(box, Color.Black, Color.White, 270f))
+            {
+                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 75)).ToArray(), Positions = pos };
+                g.FillPolygon(b, area.ToArray());
+                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                using (var p = new Pen(b, Math.Max(1f, Program.S(1.5f))) { LineJoin = LineJoin.Round }) g.DrawLines(p, pts.ToArray());
+            }
             g.SmoothingMode = old;
         }
         public static void Text(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1348,27 +1828,57 @@ namespace UsageMonitor
     // ------------------------------------------------------------------ taskbar strip
     static class TaskbarProbe
     {
-        public static volatile int IconsRight = -1;
+        public const int Unknown = int.MinValue;   // screens left of the main one have negative x
+        public static volatile int IconsRight = Unknown, TrayLeft = Unknown;
+        static IntPtr target;
+        static readonly AutoResetEvent wake = new AutoResetEvent(false);
+
+        // the taskbar on that screen, or the main one if the screen is gone or has none
+        public static IntPtr On(string screen)
+        {
+            if (!string.IsNullOrEmpty(screen) && screen != Screen.PrimaryScreen.DeviceName)
+                for (IntPtr h = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_SecondaryTrayWnd", null); h != IntPtr.Zero; h = Native.FindWindowEx(IntPtr.Zero, h, "Shell_SecondaryTrayWnd", null))
+                    if (Screen.FromHandle(h).DeviceName == screen) return h;
+            return Native.FindWindow("Shell_TrayWnd", null);
+        }
+
+        // screens that have a taskbar, left to right
+        public static List<string> Screens()
+        {
+            var main = Native.FindWindow("Shell_TrayWnd", null);
+            return Screen.AllScreens.OrderBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top)
+                .Where(s => s.Primary || On(s.DeviceName) != main).Select(s => s.DeviceName).ToList();
+        }
+
+        public static void Watch(IntPtr taskbar)
+        {
+            if (taskbar == target) return;
+            target = taskbar; IconsRight = TrayLeft = Unknown; wake.Set();
+        }
+
         public static void Start()
         {
-            var th = new Thread(() => { while (true) { try { Probe(); } catch { } Thread.Sleep(6000); } }) { IsBackground = true, Name = "probe" };
+            var th = new Thread(() => { while (true) { try { Probe(); } catch { } wake.WaitOne(6000); } }) { IsBackground = true, Name = "probe" };
             th.SetApartmentState(ApartmentState.MTA); th.Start();
         }
         static void Probe()
         {
-            IntPtr tray = Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
+            IntPtr tray = target != IntPtr.Zero ? target : Native.FindWindow("Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
             var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
             var all = root.FindAll(System.Windows.Automation.TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
-            double right = -1;
+            int right = Unknown, left = int.MaxValue;
             foreach (System.Windows.Automation.AutomationElement e in all)
             {
                 var c = e.Current; string cls = c.ClassName ?? "", id = c.AutomationId ?? "";
                 bool icon = cls.Contains("TaskListButton") || id == "StartButton" || id == "SearchButton" || id == "TaskViewButton" || id == "WidgetsButton" || id == "CopilotButton";
-                if (!icon) continue;
+                bool clock = id == "SystemTrayIcon";
+                if (!icon && !clock) continue;
                 var r = c.BoundingRectangle; if (r.IsEmpty || r.Width <= 0) continue;
-                right = Math.Max(right, r.Right);
+                if (icon) right = Math.Max(right, (int)r.Right);
+                else left = Math.Min(left, (int)r.Left);
             }
-            IconsRight = (int)right;
+            if (target != IntPtr.Zero && tray != target) return;
+            IconsRight = right; TrayLeft = left == int.MaxValue ? Unknown : left;
         }
     }
 
@@ -1380,6 +1890,10 @@ namespace UsageMonitor
         Font fText, fGlyph;
         readonly StringFormat sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap };
         readonly ContextMenuStrip menu;
+        readonly System.Windows.Forms.Timer menuGuard;
+        IntPtr menuFront;      // the window in front when the menu opened
+        bool gpuReading;
+        Action<GpuState, string> gpuFill;   // updates the GPU menu that's showing now
         bool hover, down, moved; Point downPt; int downLeft;
         DateTime detailHiddenAt = DateTime.MinValue;
         int snapTicks;
@@ -1393,18 +1907,189 @@ namespace UsageMonitor
             menu = new ContextMenuStrip();
             menu.Items.Add("Show details", null, (s, e) => ToggleDetail(true));
             menu.Items.Add("Reset power / stats", null, (s, e) => Program.Sys.Reset());
+            // quick design switcher, right on the strip's menu
+            var designs = new ToolStripMenuItem("Design");
+            foreach (var dz in Settings.Designs)
+            {
+                string id = dz[0];
+                var it = new ToolStripMenuItem(dz[1]) { Tag = id, ToolTipText = dz[2] };
+                it.Click += (s, e) => { Program.Cfg.Design = id; Program.Cfg.Save(); Tick(); };
+                designs.DropDownItems.Add(it);
+            }
+            designs.DropDownOpening += (s, e) => { foreach (ToolStripMenuItem it in designs.DropDownItems) it.Checked = (string)it.Tag == Program.Cfg.Design; };
+            menu.Items.Add(designs);
+            // tweak profiles (Stock / Gaming / ...), filled each time the menu opens
+            var profs = new ToolStripMenuItem("Profiles");
+            profs.DropDownItems.Add("…");
+            profs.DropDownOpening += (s, e) => FillProfiles(profs);
+            menu.Items.Add(profs);
+            var gpuMenu = new ToolStripMenuItem("GPU overclock");
+            gpuMenu.DropDownItems.Add("…");
+            gpuMenu.DropDownOpening += (s, e) => FillGpu(gpuMenu);
+            menu.Items.Add(gpuMenu);
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
             menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
                 MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
             menu.Items.Add("Put back next to the tray", null, (s, e) => { Program.Cfg.OffsetX = -1; Program.Cfg.Save(); Tick(); });
+            menu.Items.Add("Move to the other screen", null, (s, e) =>
+            {
+                if (!MoveScreen()) tray.ShowBalloonTip(6000, Program.AppName, NoOtherTaskbar, ToolTipIcon.Info);
+            });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
             tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = Program.AppName, Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ToggleDetail(null); };
+            menuGuard = new System.Windows.Forms.Timer { Interval = 40 };
+            menuGuard.Tick += (s, e) => GuardMenu();
+            menu.Opened += (s, e) => { menuFront = Native.GetForegroundWindow(); MousePressed(); menuGuard.Start(); };
+            menu.Closed += (s, e) => menuGuard.Stop();
             timer = new System.Windows.Forms.Timer { Interval = Program.Cfg.Interval };
             timer.Tick += (s, e) => Tick();
             Bounds = new Rectangle(-3000, -3000, 10, 10);
             TaskbarProbe.Start();
+        }
+
+        // The strip never takes focus, so Windows may not tell its menu about clicks elsewhere and it
+        // would stay open. While it's open, close it on a press outside it or when another app comes forward.
+        void GuardMenu()
+        {
+            if (!menu.Visible) { menuGuard.Stop(); return; }
+            IntPtr fg = Native.GetForegroundWindow(); int pid = 0;
+            if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out pid);
+            bool switched = fg != IntPtr.Zero && fg != menuFront && pid != Process.GetCurrentProcess().Id;
+            if (switched || (MousePressed() && !InMenu(menu, Cursor.Position))) menu.Close(ToolStripDropDownCloseReason.AppClicked);
+        }
+
+        // any mouse button down now, or pressed since the last call
+        static bool MousePressed()
+        {
+            bool any = false;
+            foreach (int vk in new[] { 1, 2, 4 }) any |= Native.GetAsyncKeyState(vk) != 0;
+            return any;
+        }
+
+        static bool InMenu(ToolStripDropDown d, Point p)
+        {
+            if (d.Visible && d.Bounds.Contains(p)) return true;
+            foreach (ToolStripItem i in d.Items)
+            {
+                var m = i as ToolStripDropDownItem;
+                if (m != null && m.HasDropDownItems && m.DropDown.Visible && InMenu(m.DropDown, p)) return true;
+            }
+            return false;
+        }
+
+        void Note(string msg, bool ok) { tray.ShowBalloonTip(8000, Program.AppName, msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning); }
+
+        void FillProfiles(ToolStripMenuItem root)
+        {
+            root.DropDownItems.Clear();
+            var all = Profiles.LoadAll();
+            foreach (var p in all)
+            {
+                var prof = p;
+                int diffs = Profiles.Differences(p).Count;
+                var it = new ToolStripMenuItem(p.Name + (diffs == 0 ? "" : "   (" + diffs + " to change)")) { Checked = diffs == 0, ToolTipText = p.Description };
+                it.Click += (s, e) => SwitchProfile(prof);
+                root.DropDownItems.Add(it);
+            }
+            if (all.Count == 0) root.DropDownItems.Add(new ToolStripMenuItem("No profiles yet") { Enabled = false });
+            root.DropDownItems.Add(new ToolStripSeparator());
+            string last = Profiles.NewestBackup();
+            var undo = new ToolStripMenuItem("Undo last switch") { Enabled = last != null };
+            if (last != null)
+            {
+                undo.ToolTipText = "Puts back the values saved before: " + Path.GetFileNameWithoutExtension(last);
+                undo.Click += (s, e) => { try { SwitchProfile(Profiles.Load(last)); } catch (Exception ex) { Note("Couldn't read the backup: " + ex.Message, false); } };
+            }
+            root.DropDownItems.Add(undo);
+            var save = new ToolStripMenuItem("Save current settings as a profile…") { Enabled = all.Count > 0, ToolTipText = "Records today's value of every setting the other profiles change" };
+            save.Click += (s, e) =>
+            {
+                string name = Ask.Text(this, Program.AppName, "Name for the new profile:", "My settings " + DateTime.Now.ToString("d MMM", CultureInfo.InvariantCulture));
+                if (name == null) return;
+                try
+                {
+                    var cap = Profiles.Capture(name, "Saved from this PC on " + DateTime.Now.ToString("d MMM yyyy HH:mm", CultureInfo.InvariantCulture) + ".", Profiles.LoadAll());
+                    Profiles.Save(cap, Path.Combine(Profiles.Dir, Profiles.Safe(name) + ".json"));
+                    Note("Saved profile " + name + " (" + cap.Items.Count + " settings).", true);
+                }
+                catch (Exception ex) { Note("Couldn't save: " + ex.Message, false); }
+            };
+            root.DropDownItems.Add(save);
+            root.DropDownItems.Add("Open profiles folder", null, (s, e) =>
+            {
+                try { Directory.CreateDirectory(Profiles.Dir); Process.Start("explorer.exe", "\"" + Profiles.Dir + "\""); } catch { }
+            });
+        }
+
+        void FillGpu(ToolStripMenuItem root)
+        {
+            root.DropDownItems.Clear();
+            var all = GpuProfiles.LoadAll(); var items = new List<ToolStripMenuItem>();
+            foreach (var p in all)
+            {
+                var prof = p;
+                var it = new ToolStripMenuItem(p.Name) { ToolTipText = GpuProfiles.Describe(p) + (p.Description.Length > 0 ? "\n" + p.Description : "") };
+                it.Click += (s, e) => SwitchGpu(prof);
+                root.DropDownItems.Add(it); items.Add(it);
+            }
+            if (all.Count == 0) root.DropDownItems.Add(new ToolStripMenuItem("No GPU profiles yet") { Enabled = false });
+            root.DropDownItems.Add(new ToolStripSeparator());
+            var status = new ToolStripMenuItem("Reading the GPU…") { Enabled = false };
+            root.DropDownItems.Add(status);
+            root.DropDownItems.Add("Open GPU profiles folder", null, (s, e) =>
+            {
+                try { Directory.CreateDirectory(GpuProfiles.Dir); Process.Start("explorer.exe", "\"" + GpuProfiles.Dir + "\""); } catch { }
+            });
+
+            // the driver takes about a second to answer, so ask in the background: the menu must not freeze
+            gpuFill = (now, err) =>
+            {
+                if (status.IsDisposed) return;
+                for (int i = 0; i < items.Count; i++) { items[i].Checked = now != null && GpuProfiles.Matches(all[i], now); items[i].Enabled = now != null; }
+                status.Text = err != null ? "Can't read the GPU: " + err : "Now: " + now;
+                var dd = root.DropDown; var wa = Screen.FromPoint(dd.Bounds.Location).WorkingArea;
+                if (dd.Visible && dd.Right > wa.Right) dd.Left = Math.Max(wa.Left, wa.Right - dd.Width);
+            };
+            if (gpuReading) return;
+            gpuReading = true;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                GpuState now = null; string err = null;
+                try { now = GpuProfiles.Read(); } catch (Exception ex) { err = ex.Message; }
+                try { BeginInvoke((Action)(() => { gpuReading = false; gpuFill(now, err); })); } catch { gpuReading = false; }
+            });
+        }
+
+        void SwitchGpu(GpuProfile p)
+        {
+            string q = "Switch the GPU to " + p.Name + "?\n\n" + GpuProfiles.Describe(p) + "\n\n" +
+                (p.Factory ? "This resets clocks, voltage, VRAM, power and fan to AMD's defaults." :
+                 "If games crash or the screen goes black with this profile, switch back to Factory (Adrenalin also resets to factory after a driver crash).");
+            if (MessageBox.Show(q, Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg; bool ok = false;
+                try { msg = GpuProfiles.Apply(p, out ok); }
+                catch (Exception ex) { msg = "GPU: couldn't apply " + p.Name + ": " + ex.Message; }
+                try { BeginInvoke((Action)(() => Note(msg, ok))); } catch { }
+            });
+        }
+
+        void SwitchProfile(TweakProfile p)
+        {
+            var d = Profiles.Differences(p);
+            if (d.Count == 0) { Note("Already on " + p.Name + ": nothing to change.", true); return; }
+            var b = new StringBuilder("Switch to " + p.Name + "?\n\n");
+            if (p.Description.Length > 0) b.Append(p.Description).Append("\n\n");
+            b.Append(d.Count).Append(d.Count == 1 ? " change:\n" : " changes:\n");
+            foreach (var x in d) b.Append("•  ").Append(x.Label).Append(":  ").Append(x.Now).Append("  →  ").Append(x.Want).Append('\n');
+            b.Append("\nYour GPU overclock profile is not changed.");
+            b.Append("\nWindows will ask for admin permission. The current values are saved first, so you can undo this from the Profiles menu.");
+            if (d.Any(x => x.Restart)) b.Append("\n\nService and memory changes take effect after a restart.");
+            if (MessageBox.Show(b.ToString(), Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Profiles.Apply(this, p, Note);
         }
 
         static Font Pick(float size, params string[] names)
@@ -1418,7 +2103,30 @@ namespace UsageMonitor
             get { var cp = base.CreateParams; cp.ExStyle |= 0x80 /*toolwindow*/ | 0x08000000 /*noactivate*/ | 0x8 /*topmost*/ | 0x80000 /*layered*/; return cp; }
         }
         protected override bool ShowWithoutActivation { get { return true; } }
-        protected override void OnLoad(EventArgs e) { base.OnLoad(e); timer.Start(); Tick(); }
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e); timer.Start(); Tick();
+            var ui = SynchronizationContext.Current;
+            ThreadPool.RegisterWaitForSingleObject(Program.ShowRequest, (state, timedOut) => ui.Post(_ => ToggleDetail(true), null), null, -1, false);
+        }
+        public const string NoOtherTaskbar = "No other screen has a taskbar. In Windows Settings > Personalisation > Taskbar > Taskbar behaviours, turn on \"Show my taskbar on all displays\".";
+
+        // next screen with a taskbar, next to its clock
+        public bool MoveScreen()
+        {
+            var screens = TaskbarProbe.Screens();
+            if (screens.Count < 2) return false;
+            string cur = screens.Contains(Program.Cfg.ScreenName) ? Program.Cfg.ScreenName : Screen.PrimaryScreen.DeviceName;
+            SetScreen(screens[(screens.IndexOf(cur) + 1) % screens.Count], -1);
+            return true;
+        }
+
+        void SetScreen(string screen, int offsetX)
+        {
+            Program.Cfg.ScreenName = screen == Screen.PrimaryScreen.DeviceName ? "" : screen;
+            Program.Cfg.OffsetX = offsetX; Program.Cfg.Save(); Tick();
+        }
+
         public void ApplySettings() { timer.Interval = Program.Cfg.Interval; Tick(); }
 
         void Tick()
@@ -1484,19 +2192,51 @@ namespace UsageMonitor
         static Settings C { get { return Program.Cfg; } }
 
         bool tight;          // shrunk to fit
-        string gauge, deco;  // from the design: gauge = segments|pills|rings|dots|none, deco = divider|cards|space
+        // from the design: gauge = segments|pills|rings|dots|neon|ascii|spark|dial|eq|glass|badge|spectrum|lcd|underline|none,
+        // deco = divider|cards|glass|lcd|space
+        string gauge, deco, dz;
+        bool themed;         // terminal and LCD use one colour of their own for everything
+        Font fLab, fVal;     // label and value fonts (same as fText except in a few designs)
+        string fontKey;
+        float asciiW, rowH;
 
-        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; }
+        class Row { public string Label = "", Value = "", Tmpl; public bool LabelIsGlyph, Gauge; public double Frac = double.NaN, Used = double.NaN; public Color Accent = Color.Empty, LabelColor = Color.Empty, ValColor = Color.Empty; public double[] Hist; public double HistMax; }
         class Group { public string Glyph; public Color GlyphColor; public List<Row> Rows = new List<Row>(); }
         class Chip { public float W; public Action<Graphics, RectangleF> Paint; }
-        class Snap { public double Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt; }
+        class Snap { public double BoardFan, CpuTemp, GpuTemp, GpuFan, Cpu, Ram, Gpu, Disk, Down, Up, RateW, Level, RemainWh, FullWh, AvgRate, MinRate, MaxRate, AllRate; public bool HasBattery, OnAC; public DateTime ResetAt;
+                     public double[] HCpu, HRam, HGpu, HDisk, HDown, HUp, HCpuT, HGpuT, HGpuF; }
 
         void Fonts()
         {
             float sz = C.TextSize == "small" ? 8.25f : C.TextSize == "large" ? 10f : 9f;
-            if (fText != null && Math.Abs(fText.SizeInPoints - sz) < 0.01f) return;
-            fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
+            string d = C.Design, key = sz.ToString(CultureInfo.InvariantCulture) + "|" + d;
+            if (fText != null && key == fontKey) return;
+            fontKey = key;
+            if (d == "terminal") fText = Pick(sz, "Cascadia Mono", "Consolas");
+            else if (d == "lcd") fText = new Font(Pick(sz, "Consolas", "Cascadia Mono"), FontStyle.Bold);
+            else fText = Pick(sz, "Segoe UI Variable Text", "Segoe UI");
             fGlyph = new Font("Segoe UI Symbol", sz + 1f);
+            fLab = d == "underline" ? Pick(sz - 1.25f, "Segoe UI Variable Small", "Segoe UI") : fText;
+            fVal = d == "underline" ? Pick(sz + 1.75f, "Segoe UI Semibold", "Segoe UI") : fText;
+        }
+
+        // the single colour of the terminal and LCD designs
+        Color Theme { get { return dz == "lcd" ? T.C(0xffb43c) : T.BarDark ? T.C(0x4ff07a) : T.C(0x127a30); } }
+        Color LblFor(Row r) { return themed ? T.Alpha(Theme, 150) : r.LabelColor == Color.Empty ? Lbl : r.LabelColor; }
+        Color ValFor(Row r)
+        {
+            if (r.ValColor != Color.Empty) return r.ValColor;
+            if (themed) return Theme;
+            if (dz == "neon" && r.Accent != Color.Empty && C.ColorMode != "mono") return T.BarDark ? T.Mix(r.Accent, Color.White, 0.45) : r.Accent;
+            return Val;
+        }
+        static double Clamp01(double f) { return double.IsNaN(f) ? 0 : Math.Max(0, Math.Min(1, f)); }
+        // a row's own colour, or green / amber / red by level when it has none (temperatures, fans)
+        Color LevelCol(Row r)
+        {
+            if (r.Accent != Color.Empty || C.ColorMode != "brand" || themed) return FillFor(r);
+            double u = Clamp01(double.IsNaN(r.Used) ? r.Frac : r.Used);
+            return u >= 0.85 ? T.Red : u >= 0.6 ? T.Amber : T.Green;
         }
 
         void Txt2(Graphics g, string s, Font f, Color c, float x, float y)
@@ -1514,12 +2254,20 @@ namespace UsageMonitor
                 case "pills": return S((tight ? 34 : 48) * GK);
                 case "dots": return 5 * S(6) + 4 * S(3 * GK);
                 case "rings": return S(13);
+                case "neon": return S((tight ? 32 : 44) * GK);
+                case "ascii": return asciiW;
+                case "spark": case "underline": return S((tight ? 30 : 42) * GK);
+                case "dial": return S(20);
+                case "eq": { float bw = Math.Max(2f, S(3 * GK)); return 6 * bw + 5 * S(1.5f); }
+                case "glass": case "spectrum": return S((tight ? 34 : 48) * GK);
+                case "lcd": { float sw = Math.Max(2f, S(2.5f * GK)); return 10 * sw + 9 * S(1); }
             }
-            return 0;
+            return 0;   // none, badge and underline sit on the value itself
         }
 
         Color FillFor(Row r)
         {
+            if (themed && C.ColorMode != "heat") return Theme;
             if (C.ColorMode == "mono") return Val;
             if (C.ColorMode == "heat")
             {
@@ -1582,6 +2330,197 @@ namespace UsageMonitor
                                 g.DrawArc(p, rc, -90, (float)(f * 360));
                         break;
                     }
+                case "neon":
+                    {
+                        // a bright core with a soft halo and a hot tip
+                        float w = GaugeW(), h = Math.Max(2f, S(3));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, T.Alpha(fill, 45));
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        for (int k = 3; k >= 1; k--)
+                        {
+                            var gr = RectangleF.Inflate(fr, k * S(1.1f), k * S(1.1f));
+                            Draw.FillRound(g, gr, gr.Height / 2, T.Alpha(fill, T.BarDark ? 26 : 18));
+                        }
+                        Draw.FillRound(g, fr, h / 2, T.BarDark ? T.Mix(fill, Color.White, 0.3) : fill);
+                        float tip = S(2.4f);
+                        using (var b = new SolidBrush(T.BarDark ? T.Mix(fill, Color.White, 0.75) : fill)) g.FillEllipse(b, fr.Right - tip, cy - tip, tip * 2, tip * 2);
+                        break;
+                    }
+                case "ascii":
+                    {
+                        // [█████░░░] in the terminal font
+                        int n = 8, lit = (int)Math.Round(f * n);
+                        string a = new string('█', lit), b = new string('█', n - lit);   // the empty part is the same block, dimmed
+                        float th = H(g, fText), ty = cy - th / 2, bx = x;
+                        Color br = T.Alpha(fill, 120);
+                        Txt2(g, "[", fText, br, bx, ty); bx += M(g, "[", fText);
+                        if (lit > 0) { Txt2(g, a, fText, fill, bx, ty); bx += M(g, a, fText); }
+                        if (n - lit > 0) { Txt2(g, b, fText, T.Alpha(fill, 42), bx, ty); bx += M(g, b, fText); }
+                        Txt2(g, "]", fText, br, bx, ty);
+                        break;
+                    }
+                case "spark":
+                    {
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var rc = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, rc.X, rc.Bottom, rc.Right, rc.Bottom);
+                        if (r.Hist != null && r.Hist.Length >= 2) Draw.Spark(g, rc, r.Hist, r.HistMax, LevelCol(r));
+                        else
+                        {
+                            // no history (AI limits): a thin level line instead
+                            float h = Math.Max(2f, S(2.5f));
+                            var lr = new RectangleF(x, cy - h / 2, w, h);
+                            Draw.FillRound(g, lr, h / 2, Track);
+                            if (f > 0) Draw.FillRound(g, new RectangleF(x, lr.Y, Math.Max(h, (float)(w * f)), h), h / 2, fill);
+                        }
+                        break;
+                    }
+                case "dial":
+                    {
+                        float w = S(20), th = Math.Max(1.5f, S(2.2f)), rad = w / 2 - th / 2;
+                        float ccx = x + w / 2, ccy = cy + rad * 0.45f;
+                        var arc = new RectangleF(ccx - rad, ccy - rad, rad * 2, rad * 2);
+                        using (var p = new Pen(Track, th)) g.DrawArc(p, arc, 180, 180);
+                        if (f > 0.005)
+                            using (var p = new Pen(fill, th) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawArc(p, arc, 180, (float)(f * 180));
+                        double ang = Math.PI * (1 + f);
+                        float nl = rad * 0.8f;
+                        using (var p = new Pen(Val, Math.Max(1f, S(1.3f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                            g.DrawLine(p, ccx, ccy, ccx + (float)Math.Cos(ang) * nl, ccy + (float)Math.Sin(ang) * nl);
+                        float hub = S(1.8f);
+                        using (var b = new SolidBrush(Val)) g.FillEllipse(b, ccx - hub, ccy - hub, hub * 2, hub * 2);
+                        break;
+                    }
+                case "eq":
+                    {
+                        // six bars of rising height; the higher ones run warmer
+                        int n = 6; float bw = Math.Max(2f, S(3 * GK)), gp = S(1.5f), mh = S(12), bottom = cy + mh / 2;
+                        double filled = f * n;
+                        bool mono = C.ColorMode == "mono";
+                        for (int i = 0; i < n; i++)
+                        {
+                            float bh = mh * (0.35f + 0.65f * i / (n - 1));
+                            var rc = new RectangleF(x + i * (bw + gp), bottom - bh, bw, bh);
+                            double t = i / (double)(n - 1);
+                            Color c = mono ? Val : themed && C.ColorMode != "heat" ? Theme
+                                    : t < 0.6 ? T.Mix(fill, T.Amber, t / 0.6) : T.Mix(T.Amber, T.Red, (t - 0.6) / 0.4);
+                            double part = filled - i;
+                            Draw.FillRound(g, rc, S(1), part >= 0.5 ? c : part > 0.1 ? T.Alpha(c, 130) : Track);
+                        }
+                        break;
+                    }
+                case "glass":
+                    {
+                        float w = GaugeW(), h = S(6);
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        Draw.FillRound(g, rc, h / 2, Track);
+                        if (f <= 0) break;
+                        var fr = new RectangleF(x, rc.Y, Math.Max(h, (float)(w * f)), h);
+                        using (var b = new LinearGradientBrush(new RectangleF(fr.X, fr.Y - 1, fr.Width, fr.Height + 2), T.Mix(fill, Color.White, 0.5), fill, 90f))
+                        using (var p = Draw.Round(fr, h / 2)) g.FillPath(b, p);
+                        if (fr.Width > h)
+                            using (var p = new Pen(Color.FromArgb(120, 255, 255, 255), 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                g.DrawLine(p, fr.X + h / 2, fr.Y + S(1.3f), fr.Right - h / 2, fr.Y + S(1.3f));
+                        break;
+                    }
+                case "spectrum":
+                    {
+                        // full cool-to-hot scale, dim beyond the level, with a marker at the level
+                        float w = GaugeW(), h = Math.Max(3f, S(4));
+                        var rc = new RectangleF(x, cy - h / 2, w, h);
+                        bool mono = C.ColorMode == "mono";
+                        Color[] cols = mono ? new[] { T.Alpha(Val, 70), T.Alpha(Val, 140), T.Alpha(Val, 200), Val }
+                                            : new[] { T.C(0x3fa9ff), T.C(0x4fd88a), T.C(0xffc23d), T.C(0xff5252) };
+                        float[] pos = { 0f, 0.45f, 0.75f, 1f };
+                        if (r.Hist != null)
+                        {
+                            // a live graph on the same cool-to-hot scale: low stretches blue, peaks run red
+                            float sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                            var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                            using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                            Draw.SparkGrad(g, sr, r.Hist, r.HistMax, cols, pos);
+                            break;
+                        }
+                        using (var path = Draw.Round(rc, h / 2))
+                        {
+                            using (var b = new LinearGradientBrush(new RectangleF(rc.X - 1, rc.Y, rc.Width + 2, rc.Height), Color.Black, Color.White, 0f))
+                            {
+                                b.InterpolationColors = new ColorBlend { Colors = cols.Select(c => T.Alpha(c, 70)).ToArray(), Positions = pos };
+                                g.FillPath(b, path);
+                                b.InterpolationColors = new ColorBlend { Colors = cols, Positions = pos };
+                                var st = g.Save();
+                                g.SetClip(new RectangleF(rc.X, rc.Y - 1, (float)(w * f), rc.Height + 2));
+                                g.FillPath(b, path);
+                                g.Restore(st);
+                            }
+                        }
+                        float mx = x + (float)(w * f), mw = Math.Max(2f, S(2.5f)), mhh = S(11);
+                        var mr = new RectangleF(mx - mw / 2, cy - mhh / 2, mw, mhh);
+                        Draw.FillRound(g, RectangleF.Inflate(mr, 1, 1), mw / 2 + 1, T.BarDark ? Color.FromArgb(150, 0, 0, 0) : Color.FromArgb(120, 255, 255, 255));
+                        Draw.FillRound(g, mr, mw / 2, Val);
+                        break;
+                    }
+                case "underline":
+                    {
+                        // only rows with a history get here: a sparkline next to the big number
+                        float w = GaugeW(), sh = Math.Max(S(8), Math.Min(rowH - S(3), S(14)));
+                        var sr = new RectangleF(x, cy - sh / 2, w, sh);
+                        using (var p = new Pen(Track, 1f)) g.DrawLine(p, sr.X, sr.Bottom, sr.Right, sr.Bottom);
+                        if (r.Hist != null) Draw.Spark(g, sr, r.Hist, r.HistMax, LevelCol(r));
+                        break;
+                    }
+                case "lcd":
+                    {
+                        int n = 10; float sw = Math.Max(2f, S(2.5f * GK)), gp = S(1), h = S(8);
+                        int lit = (int)Math.Round(f * n);
+                        for (int i = 0; i < n; i++)
+                            using (var b = new SolidBrush(i < lit ? fill : T.Alpha(fill, 38)))
+                                g.FillRectangle(b, x + i * (sw + gp), cy - h / 2, sw, h);
+                        break;
+                    }
+            }
+        }
+
+        // backing behind each group for the card, glass and LCD designs
+        void PaintPanel(Graphics gg, RectangleF rc)
+        {
+            if (deco == "cards")
+            {
+                float ch = rc.Height * C.CardH / 100f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                float rad = Math.Min(ch / 2f, S(C.CardRadius));
+                int a = (int)Math.Round(C.CardAlpha * 2.55);
+                Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
+                if (C.CardBorder)
+                    using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
+            }
+            else if (deco == "glass")
+            {
+                float ch = rc.Height * 0.74f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                var gr = new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2);
+                using (var path = Draw.Round(cr, ch / 2))
+                {
+                    Color top = T.BarDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(235, 255, 255, 255);
+                    Color bot = T.BarDark ? Color.FromArgb(12, 255, 255, 255) : Color.FromArgb(150, 255, 255, 255);
+                    using (var b = new LinearGradientBrush(gr, top, bot, 90f)) gg.FillPath(b, path);
+                    Color e1 = T.BarDark ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(255, 255, 255, 255);
+                    Color e2 = T.BarDark ? Color.FromArgb(16, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0);
+                    using (var b = new LinearGradientBrush(gr, e1, e2, 90f)) using (var pen = new Pen(b, 1f)) gg.DrawPath(pen, path);
+                }
+            }
+            else if (deco == "lcd")
+            {
+                float ch = rc.Height * 0.72f;
+                var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
+                using (var path = Draw.Round(cr, S(4)))
+                {
+                    using (var b = new LinearGradientBrush(new RectangleF(cr.X, cr.Y - 1, cr.Width, cr.Height + 2), T.C(0x1f190c), T.C(0x110d05), 90f)) gg.FillPath(b, path);
+                    using (var pen = new Pen(T.C(0x4a3a17), 1f)) gg.DrawPath(pen, path);
+                }
+                using (var pen = new Pen(Color.FromArgb(120, 0, 0, 0), 1f)) gg.DrawLine(pen, cr.X + S(4), cr.Y + 1.5f, cr.Right - S(4), cr.Y + 1.5f);
             }
         }
 
@@ -1593,7 +2532,7 @@ namespace UsageMonitor
         {
             var st = g.Save(); g.SmoothingMode = SmoothingMode.AntiAlias;
             float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, z = r.Width;
-            bool brand = C.ColorMode != "mono";
+            bool brand = C.ColorMode != "mono" && !themed;
             if (id == "claude")
             {
                 // radiating spark: 12 tapered rays of uneven length
@@ -1647,47 +2586,67 @@ namespace UsageMonitor
         // ---- one group -> a measured, paintable chip
         Chip Make(Graphics g, Group grp)
         {
-            bool card = deco == "cards";
-            float pad = card ? S(C.CardPad * (tight ? 0.7f : 1f)) : 0;
+            bool panel = deco == "cards" || deco == "glass" || deco == "lcd";
+            float pad = deco == "cards" ? S(C.CardPad * (tight ? 0.7f : 1f)) : deco == "glass" ? S(tight ? 8 : 12) : deco == "lcd" ? S(tight ? 6 : 8) : 0;
             float glyphW = grp.Glyph != null ? IconSz + S(6) : 0;
-            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fText));
+            float labW = grp.Rows.Max(r => r.Label.Length == 0 ? 0 : r.LabelIsGlyph ? IconSz : M(g, r.Label, fLab));
             float labGap = labW > 0 ? S(6) : 0;
-            bool gauges = gauge != "none" && grp.Rows.Any(r => r.Gauge);
+            bool gauges = GaugeW() > 0 && grp.Rows.Any(r => r.Gauge);
             float gw = gauges ? GaugeW() + S(6) : 0;
-            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fText), r.Tmpl == null ? 0 : M(g, r.Tmpl, fText)));
-            float w = pad * 2 + glyphW + labW + labGap + gw + valW;
+            float bp = gauge == "badge" ? S(6) : 0;   // room inside a badge
+            float valW = grp.Rows.Max(r => Math.Max(M(g, r.Value, fVal), r.Tmpl == null ? 0 : M(g, r.Tmpl, fVal)));
+            float w = pad * 2 + glyphW + labW + labGap + gw + valW + bp * 2;
             return new Chip
             {
                 W = w,
                 Paint = (gg, rc) =>
                 {
-                    if (card)
-                    {
-                        float ch = rc.Height * C.CardH / 100f;
-                        var cr = new RectangleF(rc.X, rc.Y + (rc.Height - ch) / 2f, rc.Width, ch);
-                        float rad = Math.Min(ch / 2f, S(C.CardRadius));
-                        int a = (int)Math.Round(C.CardAlpha * 2.55);
-                        Draw.FillRound(gg, cr, rad, T.BarDark ? Color.FromArgb(a, 255, 255, 255) : Color.FromArgb(Math.Min(255, 60 + a * 3), 255, 255, 255));
-                        if (C.CardBorder)
-                            using (var path = Draw.Round(cr, rad)) using (var pen = new Pen(T.BarDark ? Color.FromArgb(Math.Min(255, 14 + a), 255, 255, 255) : Color.FromArgb(28, 0, 0, 0))) gg.DrawPath(pen, path);
-                    }
-                    float th = H(gg, fText), lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
+                    if (panel) PaintPanel(gg, rc);
+                    float th = H(gg, fVal), lth = H(gg, fLab);
+                    float lh = Math.Min((rc.Height - S(4)) / Math.Max(1, grp.Rows.Count), Math.Max(S(13), th * 0.98f) * C.LinePct / 100f);
                     float top = rc.Y + (rc.Height - lh * grp.Rows.Count) / 2f;
                     float x = rc.X + pad;
+                    rowH = lh;
                     if (grp.Glyph != null)
                     {
-                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), grp.GlyphColor);
+                        DrawBrand(gg, grp.Glyph, new RectangleF(x, rc.Y + (rc.Height - IconSz) / 2f, IconSz, IconSz), themed ? Theme : grp.GlyphColor);
                         x += glyphW;
                     }
                     for (int i = 0; i < grp.Rows.Count; i++)
                     {
                         var r = grp.Rows[i];
                         float cy = top + lh * i + lh / 2f;
-                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), r.LabelColor == Color.Empty ? Lbl : r.LabelColor);
-                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fText, r.LabelColor == Color.Empty ? Lbl : r.LabelColor, x, cy - H(gg, fText) / 2f);
+                        if (r.LabelIsGlyph) DrawBrand(gg, r.Label, new RectangleF(x, cy - IconSz / 2f, IconSz, IconSz), themed ? Theme : LblFor(r));
+                        else if (r.Label.Length > 0) Txt2(gg, r.Label, fLab, LblFor(r), x, cy - lth / 2f);
                         float vx = x + labW + labGap;
                         if (gauges) { if (r.Gauge) DrawGauge(gg, vx, cy, r); vx += gw; }
-                        Txt2(gg, r.Value, fText, r.ValColor == Color.Empty ? Val : r.ValColor, vx, cy - th / 2f);
+                        Color vc = ValFor(r);
+                        if (gauge == "badge")
+                        {
+                            // a chip behind the number, stronger as the level rises
+                            float bh = Math.Min(th + S(2), lh - S(1.5f));
+                            var br = new RectangleF(vx, cy - bh / 2f, valW + bp * 2, bh);
+                            Color bc;
+                            if (r.ValColor != Color.Empty) bc = T.Alpha(r.ValColor, T.BarDark ? 120 : 95);
+                            else if (!double.IsNaN(r.Frac)) bc = T.Alpha(LevelCol(r), (int)(45 + 110 * Clamp01(r.Frac)));
+                            else bc = Track;
+                            Draw.FillRound(gg, br, S(4), bc);
+                            vc = Val; vx += bp;
+                        }
+                        if (deco == "lcd")
+                        {
+                            // unlit segments: every digit shows a faint 8 behind it
+                            string ghost = new string(r.Value.Select(ch => char.IsDigit(ch) ? '8' : ch).ToArray());
+                            Txt2(gg, ghost, fVal, T.Alpha(Theme, 30), vx, cy - th / 2f);
+                        }
+                        Txt2(gg, r.Value, fVal, vc, vx, cy - th / 2f);
+                        if (gauge == "underline" && !double.IsNaN(r.Frac))
+                        {
+                            float uh = Math.Max(1.5f, S(1.8f)), uy = cy + th * 0.40f;
+                            Draw.FillRound(gg, new RectangleF(vx, uy, valW, uh), uh / 2, Track);
+                            double ff = Clamp01(r.Frac);
+                            if (ff > 0) Draw.FillRound(gg, new RectangleF(vx, uy, Math.Max(uh, (float)(valW * ff)), uh), uh / 2, LevelCol(r));
+                        }
                     }
                 }
             };
@@ -1696,9 +2655,22 @@ namespace UsageMonitor
         // ---- data
         Snap Take(bool demo)
         {
-            if (demo) return new Snap { Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83) };
+            if (demo) return new Snap { CpuTemp = 52, GpuTemp = 41, GpuFan = 30, BoardFan = 45, Cpu = 23, Ram = 61, Gpu = 8, Disk = 3, Down = 1.4e6, Up = 86e3, RateW = -6.2, Level = 72, RemainWh = 48, FullWh = 68, AvgRate = -5.4, MinRate = -9.8, MaxRate = -3.1, AllRate = -5.9, HasBattery = true, ResetAt = DateTime.Now.AddMinutes(-83),
+                                        HCpu = Fake(1, 23, 12), HRam = Fake(2, 61, 2), HGpu = Fake(3, 8, 6), HDisk = Fake(4, 3, 3), HDown = Fake(5, 1.4e6, 9e5), HUp = Fake(6, 86e3, 50e3),
+                                        HCpuT = Fake(7, 52, 6), HGpuT = Fake(8, 41, 3), HGpuF = Fake(9, 30, 4) };
             var s = Program.Sys;
-            lock (s.Lock) return new Snap { Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt };
+            const int n = 60;   // about the last minute
+            lock (s.Lock) return new Snap { CpuTemp = s.CpuTemp, GpuTemp = s.GpuTemp, GpuFan = s.GpuFan, BoardFan = s.BoardFan, Cpu = s.Cpu, Ram = s.Ram, Gpu = s.Gpu, Disk = s.Disk, Down = s.Down, Up = s.Up, RateW = s.RateW, Level = s.Level, RemainWh = s.RemainWh, FullWh = s.FullWh, AvgRate = s.sRate.Avg, MinRate = s.sRate.Min, MaxRate = s.sRate.Max, AllRate = s.sRate.AllAvg, HasBattery = s.HasBattery, OnAC = s.OnAC, ResetAt = s.ResetAt,
+                                            HCpu = Last(s.hCpu, n), HRam = Last(s.hRam, n), HGpu = Last(s.hGpu, n), HDisk = Last(s.hDisk, n), HDown = Last(s.hDown, n), HUp = Last(s.hUp, n),
+                                            HCpuT = Last(s.hCpuTemp, n), HGpuT = Last(s.hGpuTemp, n), HGpuF = Last(s.hGpuFan, n) };
+        }
+        static double[] Last(Ring r, int n) { var v = r.Values(); return v.Length <= n ? v : v.Skip(v.Length - n).ToArray(); }
+        // wavy sample history for the previews in Settings
+        static double[] Fake(int seed, double mid, double amp)
+        {
+            var v = new double[60];
+            for (int i = 0; i < v.Length; i++) v[i] = Math.Max(0, mid + amp * (0.7 * Math.Sin(i * 0.31 + seed) + 0.4 * Math.Sin(i * 1.13 + seed * 2.1)));
+            return v;
         }
 
         static Limit Lim(string prov, string key, bool demo)
@@ -1743,10 +2715,23 @@ namespace UsageMonitor
         List<Chip> Build(Graphics g, bool compact, bool demo = false)
         {
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            tight = compact; Fonts();
-            string d = C.Design;
-            gauge = d == "minimal" ? "none" : d == "cards" ? "pills" : d;
-            deco = d == "cards" ? "cards" : (d == "segments" || d == "pills" || d == "dots") ? "divider" : "space";
+            tight = compact;
+            string d = C.Design; dz = d;
+            switch (d)
+            {
+                case "minimal": gauge = "none"; deco = "space"; break;
+                case "cards": gauge = "pills"; deco = "cards"; break;
+                case "segments": case "pills": case "dots": gauge = d; deco = "divider"; break;
+                case "terminal": gauge = "ascii"; deco = "divider"; break;
+                case "spark": case "eq": case "spectrum": gauge = d; deco = "divider"; break;
+                case "glass": gauge = "glass"; deco = "glass"; break;
+                case "lcd": gauge = "lcd"; deco = "lcd"; break;
+                case "badges": gauge = "badge"; deco = "space"; break;
+                default: gauge = d; deco = "space"; break;   // rings, neon, dial, underline
+            }
+            themed = d == "terminal" || d == "lcd";
+            Fonts();
+            asciiW = M(g, "[" + new string('█', 8) + "]", fText);
             bool dk = T.BarDark, mono = C.ColorMode == "mono";
             var s = Take(demo);
 
@@ -1765,14 +2750,30 @@ namespace UsageMonitor
                             double hot = id == "ram" ? 92 : 85, warn = id == "ram" ? 80 : 60;
                             single(new Row { Label = id == "ram" ? "RAM" : id == "disk" ? "DSK" : id.ToUpperInvariant(), Value = F.Pct(v), Tmpl = "100%",
                                              Gauge = C.SysGauges, Frac = v / 100, Accent = T.M(id, dk),
-                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty });
+                                             ValColor = v >= hot ? T.Red : v >= warn ? T.Amber : Color.Empty,
+                                             Hist = id == "cpu" ? s.HCpu : id == "ram" ? s.HRam : id == "gpu" ? s.HGpu : s.HDisk, HistMax = 100 });
                             break;
                         }
+                    case "cputemp": case "gputemp":
+                        {
+                            double v = id == "cputemp" ? s.CpuTemp : s.GpuTemp;
+                            single(new Row { Label = id == "cputemp" ? "CPU" : "GPU", Value = double.IsNaN(v) ? "n/a" : F.Num(v, 0) + " °C", Tmpl = "100 °C",
+                                             ValColor = v >= 85 ? T.Red : v >= 70 ? T.Amber : Color.Empty,
+                                             Frac = v / 100, Hist = double.IsNaN(v) ? null : id == "cputemp" ? s.HCpuT : s.HGpuT, HistMax = 100 });
+                            break;
+                        }
+                    case "gpufan":
+                        single(new Row { Label = "GFAN", Value = F.Has(s.GpuFan) ? F.Pct(s.GpuFan) : "n/a", Tmpl = "100%",
+                                         Frac = s.GpuFan / 100, Hist = F.Has(s.GpuFan) ? s.HGpuF : null, HistMax = 100 });
+                        break;
+                    case "boardfan":
+                        single(new Row { Label = "FAN", Value = F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : "n/a", Tmpl = "100%", Frac = s.BoardFan / 100 });
+                        break;
                     case "net":
                         {
                             var gr = new Group();
-                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk) });
-                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk) });
+                            gr.Rows.Add(new Row { Label = "↓", Value = F.Rate(s.Down), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("down", dk), Accent = T.M("down", dk), Hist = s.HDown });
+                            gr.Rows.Add(new Row { Label = "↑", Value = F.Rate(s.Up), Tmpl = "888 KB/s", LabelColor = mono ? Color.Empty : T.M("up", dk), Accent = T.M("up", dk), Hist = s.HUp });
                             multi(gr);
                             break;
                         }
@@ -1788,6 +2789,27 @@ namespace UsageMonitor
                             else if (rate > 0.05) { val = "+" + rate.ToString("F1", CultureInfo.InvariantCulture) + " W"; vc = T.Green; }
                             else { val = (-rate).ToString("F1", CultureInfo.InvariantCulture) + " W"; if (-rate >= 18) vc = T.Amber; }
                             single(new Row { Label = lab, Value = val, Tmpl = "88.8 W", ValColor = vc });
+                            break;
+                        }
+                    case "mouse": case "kbd":
+                        {
+                            var dv = Program.Devices;
+                            var row = new Row { Label = id == "mouse" ? "MSE" : "KBD", Value = "—", Tmpl = "100% · ~88h", Gauge = C.SysGauges };
+                            int level = demo ? (id == "mouse" ? 84 : 62) : -1;
+                            string left = demo ? (id == "mouse" ? "~74h" : "26h") : "";
+                            bool charging = false;
+                            if (!demo) lock (dv.Lock)
+                            {
+                                var p = id == "mouse" ? dv.Mouse : dv.Keyboard;
+                                if (p.Level >= 0) { level = p.Level; charging = p.Charging; left = p.Left; }
+                            }
+                            if (level >= 0)
+                            {
+                                row.Value = F.Pct(level) + " · " + (charging ? "chg" : left);
+                                row.Frac = level / 100.0; row.Used = 1 - level / 100.0;
+                                row.ValColor = charging ? T.Green : level <= 15 ? T.Red : level <= 30 ? T.Amber : Color.Empty;
+                            }
+                            single(row);
                             break;
                         }
                     case "session":
@@ -1835,10 +2857,18 @@ namespace UsageMonitor
                 }
             }
             if (pending != null) { var p = new Group(); p.Rows.Add(pending); groups.Add(p); }
+            // sparklines are the point of that design, so every row with a history gets one
+            // (Spectrum and Underline show them too; Underline's AI rows keep just their line under the number)
+            foreach (var gr in groups)
+                foreach (var r in gr.Rows)
+                {
+                    if (gauge == "spark" || gauge == "spectrum") { if (r.Hist != null) r.Gauge = true; }
+                    else if (gauge == "underline") r.Gauge = r.Hist != null;
+                }
             return groups.Select(gr => Make(g, gr)).ToList();
         }
 
-        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : deco == "cards" ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
+        float Gap { get { float b = deco == "divider" ? (tight ? 14 : 20) : (deco == "cards" || deco == "glass" || deco == "lcd") ? 5 : (tight ? 12 : 18); return S(b * C.GapPct / 100f); } }
         float Lead { get { return deco == "divider" ? S(12) : S(4); } }
         float Total(List<Chip> chips) { return chips.Count == 0 ? S(70) : Lead + chips.Sum(c => c.W) + Gap * (chips.Count - 1) + S(6); }
 
@@ -1853,7 +2883,7 @@ namespace UsageMonitor
                 else if (!snapshot) g.Clear(Color.FromArgb(1, 0, 0, 0)); // nearly invisible but still clickable
                 if (hover && !snapshot) Draw.FillRound(g, new RectangleF(0, S(4), w - 1, h - S(8)), S(7), T.BarDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
                 if (chips.Count == 0) { Fonts(); Txt2(g, "Usage Monitor", fText, Lbl, S(10), (h - H(g, fText)) / 2); return bmp; }
-                Color div = T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
+                Color div = themed ? T.Alpha(Theme, 80) : T.BarDark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(50, 0, 0, 0);
                 float x = Lead;
                 using (var pen = new Pen(div, Math.Max(1f, S(1.1f))) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
@@ -1888,7 +2918,9 @@ namespace UsageMonitor
 
         void Render()
         {
-            Native.RECT tb; IntPtr trayWnd = Native.FindWindow("Shell_TrayWnd", null);
+            // while dragging, follow the mouse from one screen's taskbar to the other
+            Native.RECT tb; IntPtr trayWnd = TaskbarProbe.On(down && moved ? Screen.FromPoint(Cursor.Position).DeviceName : C.ScreenName);
+            TaskbarProbe.Watch(trayWnd);
             int h, x, y; List<Chip> chips;
             using (var mb = new Bitmap(1, 1)) using (var mg = Graphics.FromImage(mb))
             {
@@ -1897,7 +2929,10 @@ namespace UsageMonitor
                 {
                     h = tb.Bottom - tb.Top; y = tb.Top;
                     Native.RECT nr; IntPtr notify = Native.FindWindowEx(trayWnd, IntPtr.Zero, "TrayNotifyWnd", null);
-                    int trayLeft = (notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > tb.Left + (tb.Right - tb.Left) / 2) ? nr.Left : tb.Right - S(330);
+                    // other screens have no tray window, only a clock that the probe finds
+                    int clock = TaskbarProbe.TrayLeft, mid = tb.Left + (tb.Right - tb.Left) / 2;
+                    int trayLeft = notify != IntPtr.Zero && Native.GetWindowRect(notify, out nr) && nr.Left > mid ? nr.Left
+                                 : clock > mid && clock < tb.Right ? clock : tb.Right - S(notify != IntPtr.Zero ? 330 : 130);
                     int icons = TaskbarProbe.IconsRight;
                     bool dragging = down && moved;
                     // room available: from the icons (or where you dragged it) up to the tray
@@ -1905,7 +2940,7 @@ namespace UsageMonitor
                     if (!dragging)
                     {
                         if (C.OffsetX >= 0) avail = trayLeft - (tb.Left + C.OffsetX) - S(4);
-                        else if (icons > 0 && trayLeft > icons) avail = trayLeft - icons - S(8);
+                        else if (icons != TaskbarProbe.Unknown && trayLeft > icons) avail = trayLeft - icons - S(8);
                     }
                     if (Total(chips) > avail)
                     {
@@ -1926,7 +2961,7 @@ namespace UsageMonitor
                 }
             }
 
-            bool hide = C.HideFullscreen && ForegroundIsFullscreen();
+            bool hide = C.HideFullscreen && ForegroundIsFullscreen(Screen.FromPoint(new Point(x, y + h / 2)).DeviceName);
             if (hide) { if (Visible) Visible = false; return; }
             if (!Visible) Visible = true;
 
@@ -1934,14 +2969,16 @@ namespace UsageMonitor
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         }
 
-        static bool ForegroundIsFullscreen()
+        // only a full-screen app on the strip's own screen counts
+        static bool ForegroundIsFullscreen(string stripScreen)
         {
             IntPtr fg = Native.GetForegroundWindow(); if (fg == IntPtr.Zero) return false;
             var sb = new StringBuilder(64); Native.GetClassName(fg, sb, 64);
             string cls = sb.ToString();
             if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
             Native.RECT r; if (!Native.GetWindowRect(fg, out r)) return false;
-            var scr = Screen.FromHandle(fg).Bounds;
+            var on = Screen.FromHandle(fg); if (on.DeviceName != stripScreen) return false;
+            var scr = on.Bounds;
             return r.Left <= scr.Left && r.Top <= scr.Top && r.Right >= scr.Right && r.Bottom >= scr.Bottom;
         }
 
@@ -1989,12 +3026,12 @@ namespace UsageMonitor
                 down = false;
                 if (moved)
                 {
-                    Native.RECT tb; IntPtr t = Native.FindWindow("Shell_TrayWnd", null);
-                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) { Program.Cfg.OffsetX = Math.Max(0, Left - tb.Left); Program.Cfg.Save(); }
+                    Native.RECT tb; IntPtr t = TaskbarProbe.On(Screen.FromPoint(Cursor.Position).DeviceName);
+                    if (t != IntPtr.Zero && Native.GetWindowRect(t, out tb)) SetScreen(Screen.FromHandle(t).DeviceName, Math.Max(0, Left - tb.Left));
                 }
                 else ToggleDetail(null);
             }
-            else if (e.Button == MouseButtons.Right) menu.Show(Cursor.Position);
+            else if (e.Button == MouseButtons.Right) { Native.SetForegroundWindow(Handle); menu.Show(Cursor.Position); }
             base.OnMouseUp(e);
         }
 
@@ -2310,7 +3347,17 @@ namespace UsageMonitor
                 Tile(new Rectangle(p, y, tw, th), "Disk", F.Pct(s.Disk), F.Rate(s.DiskR + s.DiskW), s.hDisk.Values(), 100, T.M("disk", T.Dark));
                 Tile(new Rectangle(p + tw + gap, y, tw, th), "Download", F.Rate(s.Down), "", s.hDown.Values(), 0, T.M("down", T.Dark));
                 Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "Upload", F.Rate(s.Up), "", s.hUp.Values(), 0, T.M("up", T.Dark));
-                y += th;
+                y += th + gap;
+                const string na = "Not available";
+                bool hasTemp = !double.IsNaN(s.GpuTemp), hasFan = !double.IsNaN(s.GpuFan);
+                bool hasCpuTemp = !double.IsNaN(s.CpuTemp);
+                Tile(new Rectangle(p, y, tw, th), "CPU temp", hasCpuTemp ? F.Num(s.CpuTemp, 0) + " °C" : na, "", hasCpuTemp ? s.hCpuTemp.Values() : new double[0], 100, T.M("cpu", T.Dark));
+                Tile(new Rectangle(p + tw + gap, y, tw, th), "GPU temp", hasTemp ? F.Num(s.GpuTemp, 0) + " °C" : na, "", hasTemp ? s.hGpuTemp.Values() : new double[0], 100, T.M("gpu", T.Dark));
+                Tile(new Rectangle(p + 2 * (tw + gap), y, tw, th), "GPU fan", hasFan ? F.Pct(s.GpuFan) : na, hasFan && s.GpuFan == 0 ? "stopped" : "", hasFan ? s.hGpuFan.Values() : new double[0], 100, T.M("gpu", T.Dark));
+                y += th + gap;
+                Draw.Text(g, "CPU / case fans", fLbl, T.Dim, p + S(2), y);
+                Draw.TextR(g, F.Has(s.BoardFan) ? F.Pct(s.BoardFan) : na, fVal, T.Text, W - p - S(2), y);
+                y += S(17);
 
                 // ---- battery + stats table
                 var since = DateTime.Now - s.ResetAt;
@@ -2327,7 +3374,13 @@ namespace UsageMonitor
                 }
                 rows.Add(Tuple.Create("CPU", s.sCpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("GPU", s.sGpu, (Func<double, string>)(v => F.Num(v, 1) + " %")));
-                rows.Add(Tuple.Create("Memory", s.sRam, (Func<double, string>)(v => F.Num(v, 1) + " %")));
+                if (hasCpuTemp) rows.Add(Tuple.Create("CPU temp", s.sCpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                if (hasTemp)
+                {
+                    rows.Add(Tuple.Create("GPU temp", s.sGpuTemp, (Func<double, string>)(v => F.Num(v, 0) + " °C")));
+                    rows.Add(Tuple.Create("GPU fan", s.sGpuFan, (Func<double, string>)(v => F.Pct(v))));
+                }
+                rows.Add(Tuple.Create("Memory", s.sRam,(Func<double, string>)(v => F.Num(v, 1) + " %")));
                 rows.Add(Tuple.Create("Download", s.sDown, (Func<double, string>)(v => F.Rate(v))));
                 rows.Add(Tuple.Create("Upload", s.sUp, (Func<double, string>)(v => F.Rate(v))));
 
@@ -2386,6 +3439,27 @@ namespace UsageMonitor
                     y += r.Height;
                 }
                 else { Draw.Text(g, "No battery detected.", fLbl, T.Dim, p, y); y += S(20); }
+            }
+
+            // ---- mouse and keyboard
+            var dev = Program.Devices;
+            lock (dev.Lock)
+            {
+                Sec("Mouse & keyboard", "");
+                foreach (var d in new[] { dev.Mouse, dev.Keyboard })
+                {
+                    Draw.Text(g, d.Name, fLbl, T.Text, p, y);
+                    if (d.Level < 0) { Draw.TextR(g, "Not found", fLbl, T.Dim, W - p, y); y += S(22); continue; }
+                    Draw.TextR(g, d.Level + "%" + (d.Charging ? " · charging" : " · " + d.Left + " of use left"), fVal, T.Text, W - p, y);
+                    y += S(20);
+                    var meter = new RectangleF(p, y, W - 2 * p, S(6));
+                    Draw.FillRound(g, meter, S(3), T.Card);
+                    Draw.FillRound(g, new RectangleF(meter.X, meter.Y, Math.Max(S(6), meter.Width * d.Level / 100f), meter.Height), S(3), d.Level <= 15 ? T.Red : d.Level <= 30 ? T.Amber : T.Green);
+                    y += S(9);
+                    string note = d.Measured ? "from your measured drain, " + F.Num(d.Drop / d.Hours, 1) + "% per hour" : "~ estimate from the rated " + d.RatedHours + " h until your drain is measured";
+                    if (!d.Fresh) note = "asleep or off · last read " + d.Seen.ToString("d MMM HH:mm", CultureInfo.InvariantCulture);
+                    Draw.Text(g, note, fSmall, T.Dim, p, y); y += S(22);
+                }
             }
 
             // ---- Claude
@@ -2596,6 +3670,675 @@ namespace UsageMonitor
         }
     }
 
+    // ------------------------------------------------------------------ tweak profiles
+    // A profile is a JSON file in %APPDATA%\UsageMonitor\profiles: registry values, service start
+    // types, a power plan and memory compression. Switching runs an elevated copy of the app
+    // (--apply-profile), which first saves the current value of everything it will change into
+    // profiles\backups, so every switch can be undone.
+    class ProfItem
+    {
+        public string Label, Hive, Key, Name, Kind;   // Kind: dword, qword, string, expand, delete
+        public object Value;
+        public bool IsService;
+        public string Id { get { return (Hive + "\\" + Key + "\\" + Name).ToLowerInvariant(); } }
+        public ProfItem Copy() { return (ProfItem)MemberwiseClone(); }
+    }
+
+    class TweakProfile
+    {
+        public string Name = "", Description = "", FilePath;
+        public List<ProfItem> Items = new List<ProfItem>();
+        public string PowerPlan;            // GUID, null = leave alone
+        public bool? MemoryCompression;     // null = leave alone
+    }
+
+    static class Profiles
+    {
+        public static string Dir { get { return Path.Combine(Settings.Dir, "profiles"); } }
+        public static string BackupDir { get { return Path.Combine(Dir, "backups"); } }
+        static readonly string[] StartNames = { "boot", "system", "auto", "manual", "disabled" };
+        const string SvcRoot = @"SYSTEM\CurrentControlSet\Services\";
+
+        // ---- files
+        public static List<TweakProfile> LoadAll()
+        {
+            var list = new List<TweakProfile>();
+            try
+            {
+                if (!Directory.Exists(Dir)) return list;
+                foreach (var f in Directory.GetFiles(Dir, "*.json"))
+                    try { list.Add(Load(f)); } catch (Exception ex) { Sampler.Log("profile " + f + ": " + ex.Message); }
+            }
+            catch { }
+            list.Sort((a, b) => a.Name == "Stock" ? -1 : b.Name == "Stock" ? 1 : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return list;
+        }
+
+        public static string NewestBackup()
+        {
+            try { return Directory.GetFiles(BackupDir, "*.json").OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault(); } catch { return null; }
+        }
+
+        static string Str(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null; }
+
+        public static TweakProfile Load(string file)
+        {
+            var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+            var p = new TweakProfile { FilePath = file, Name = Str(d, "name") ?? Path.GetFileNameWithoutExtension(file), Description = Str(d, "description") ?? "" };
+            object o;
+            if (d.TryGetValue("registry", out o) && o is object[])
+                foreach (Dictionary<string, object> r in (object[])o)
+                {
+                    string full = Str(r, "key") ?? ""; int cut = full.IndexOf('\\');
+                    var it = new ProfItem { Label = Str(r, "label"), Hive = cut < 0 ? full : full.Substring(0, cut), Key = cut < 0 ? "" : full.Substring(cut + 1), Name = Str(r, "name") ?? "" };
+                    object del;
+                    if (r.TryGetValue("delete", out del) && del is bool && (bool)del) it.Kind = "delete";
+                    else { it.Kind = (Str(r, "type") ?? "string").ToLowerInvariant(); r.TryGetValue("value", out it.Value); }
+                    if (it.Label == null) it.Label = it.Name;
+                    p.Items.Add(it);
+                }
+            if (d.TryGetValue("services", out o) && o is Dictionary<string, object>)
+                foreach (var kv in (Dictionary<string, object>)o)
+                {
+                    int start = Array.IndexOf(StartNames, Convert.ToString(kv.Value).ToLowerInvariant());
+                    if (start < 0) throw new Exception("service " + kv.Key + ": use auto, manual or disabled");
+                    p.Items.Add(new ProfItem { Label = "Service " + kv.Key, Hive = "HKLM", Key = SvcRoot + kv.Key, Name = "Start", Kind = "dword", Value = start, IsService = true });
+                }
+            p.PowerPlan = Str(d, "powerPlan");
+            if (d.TryGetValue("memoryCompression", out o) && o is bool) p.MemoryCompression = (bool)o;
+            return p;
+        }
+
+        static string J(string s)
+        {
+            var b = new StringBuilder("\"");
+            foreach (char c in s ?? "")
+                if (c == '"' || c == '\\') b.Append('\\').Append(c);
+                else if (c < ' ') b.Append("\\u").Append(((int)c).ToString("x4"));
+                else b.Append(c);
+            return b.Append('"').ToString();
+        }
+
+        public static void Save(TweakProfile p, string file)
+        {
+            var b = new StringBuilder();
+            b.Append("{\n  \"name\": ").Append(J(p.Name)).Append(",\n  \"description\": ").Append(J(p.Description)).Append(",\n  \"registry\": [\n");
+            var reg = p.Items.Where(i => !i.IsService).ToList();
+            for (int i = 0; i < reg.Count; i++)
+            {
+                var it = reg[i];
+                b.Append("    { \"label\": ").Append(J(it.Label)).Append(", \"key\": ").Append(J(it.Hive + "\\" + it.Key)).Append(", \"name\": ").Append(J(it.Name)).Append(", ");
+                if (it.Kind == "delete") b.Append("\"delete\": true }");
+                else if (it.Kind == "dword" || it.Kind == "qword") b.Append("\"type\": ").Append(J(it.Kind)).Append(", \"value\": ").Append(Convert.ToInt64(it.Value).ToString(CultureInfo.InvariantCulture)).Append(" }");
+                else b.Append("\"type\": ").Append(J(it.Kind)).Append(", \"value\": ").Append(J(Convert.ToString(it.Value))).Append(" }");
+                b.Append(i < reg.Count - 1 ? ",\n" : "\n");
+            }
+            b.Append("  ]");
+            var svc = p.Items.Where(i => i.IsService).ToList();
+            if (svc.Count > 0)
+            {
+                b.Append(",\n  \"services\": {\n");
+                for (int i = 0; i < svc.Count; i++)
+                {
+                    long v = svc[i].Kind == "delete" ? 3 : Convert.ToInt64(svc[i].Value);
+                    b.Append("    ").Append(J(svc[i].Key.Substring(SvcRoot.Length))).Append(": ").Append(J(v >= 0 && v < StartNames.Length ? StartNames[v] : "manual"));
+                    b.Append(i < svc.Count - 1 ? ",\n" : "\n");
+                }
+                b.Append("  }");
+            }
+            if (p.PowerPlan != null) b.Append(",\n  \"powerPlan\": ").Append(J(p.PowerPlan));
+            if (p.MemoryCompression.HasValue) b.Append(",\n  \"memoryCompression\": ").Append(p.MemoryCompression.Value ? "true" : "false");
+            b.Append("\n}\n");
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, b.ToString(), new UTF8Encoding(false));
+        }
+
+        // ---- reading and writing the system
+        static RegistryKey Base(string hive)
+        {
+            RegistryHive h;
+            switch (hive.ToUpperInvariant())
+            {
+                case "HKLM": case "HKEY_LOCAL_MACHINE": h = RegistryHive.LocalMachine; break;
+                case "HKCU": case "HKEY_CURRENT_USER": h = RegistryHive.CurrentUser; break;
+                case "HKU": case "HKEY_USERS": h = RegistryHive.Users; break;
+                default: throw new Exception("unknown registry hive " + hive);
+            }
+            return RegistryKey.OpenBaseKey(h, RegistryView.Registry64);
+        }
+
+        // the item as it is on this PC right now (Kind "delete" when the value isn't there)
+        public static ProfItem Current(ProfItem want)
+        {
+            var now = want.Copy(); now.Kind = "delete"; now.Value = null;
+            try
+            {
+                using (var b = Base(want.Hive)) using (var k = b.OpenSubKey(want.Key))
+                {
+                    object v = k == null ? null : k.GetValue(want.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (v == null) return now;
+                    switch (k.GetValueKind(want.Name))
+                    {
+                        case RegistryValueKind.DWord: now.Kind = "dword"; now.Value = (long)(uint)(int)v; break;
+                        case RegistryValueKind.QWord: now.Kind = "qword"; now.Value = (long)v; break;
+                        case RegistryValueKind.ExpandString: now.Kind = "expand"; now.Value = v; break;
+                        case RegistryValueKind.String: now.Kind = "string"; now.Value = v; break;
+                        default: now.Kind = "other"; now.Value = v; break;
+                    }
+                }
+            }
+            catch { now.Kind = "unreadable"; }
+            return now;
+        }
+
+        public static bool Same(ProfItem want, ProfItem now)
+        {
+            if (want.Kind == "delete" || now.Kind == "delete") return want.Kind == now.Kind;
+            if (want.Kind == "dword" || want.Kind == "qword")
+                try { return (now.Kind == "dword" || now.Kind == "qword") && Convert.ToInt64(want.Value) == Convert.ToInt64(now.Value); } catch { return false; }
+            return (now.Kind == "string" || now.Kind == "expand") && string.Equals(Convert.ToString(want.Value), Convert.ToString(now.Value), StringComparison.Ordinal);
+        }
+
+        public static string Show(ProfItem it)
+        {
+            if (it.Kind == "delete") return "not set";
+            if (it.Kind == "unreadable") return "?";
+            if (it.IsService) { long v = Convert.ToInt64(it.Value); return v >= 0 && v < StartNames.Length ? StartNames[v] : v.ToString(); }
+            return Convert.ToString(it.Value, CultureInfo.InvariantCulture);
+        }
+
+        static void Write(ProfItem it)
+        {
+            using (var b = Base(it.Hive))
+            {
+                if (it.Kind == "delete")
+                {
+                    using (var k = b.OpenSubKey(it.Key, true)) if (k != null) k.DeleteValue(it.Name, false);
+                    return;
+                }
+                using (var k = b.CreateSubKey(it.Key))
+                {
+                    if (k == null) throw new Exception("can't open " + it.Key);
+                    switch (it.Kind)
+                    {
+                        case "dword": k.SetValue(it.Name, unchecked((int)(uint)Convert.ToInt64(it.Value)), RegistryValueKind.DWord); break;
+                        case "qword": k.SetValue(it.Name, Convert.ToInt64(it.Value), RegistryValueKind.QWord); break;
+                        case "expand": k.SetValue(it.Name, Convert.ToString(it.Value), RegistryValueKind.ExpandString); break;
+                        case "string": k.SetValue(it.Name, Convert.ToString(it.Value), RegistryValueKind.String); break;
+                        default: throw new Exception("unknown type " + it.Kind);
+                    }
+                }
+            }
+        }
+
+        static string Run(string exe, string args)
+        {
+            var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            using (var p = Process.Start(psi))
+            {
+                string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                p.WaitForExit(30000);
+                if (p.ExitCode != 0) throw new Exception(o.Trim());
+                return o;
+            }
+        }
+
+        public static string ActivePlan()
+        {
+            try
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(Run("powercfg.exe", "/getactivescheme"), @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+                return m.Success ? m.Value.ToLowerInvariant() : null;
+            }
+            catch { return null; }
+        }
+
+        // the Memory Compression process only exists while compression is on; no admin needed to see it
+        public static bool MemoryCompressionOn() { return Process.GetProcessesByName("Memory Compression").Length > 0; }
+
+        // what would change; also used for the tick in the menu
+        public class Diff { public string Label, Now, Want; public bool Restart; }
+        public static List<Diff> Differences(TweakProfile p)
+        {
+            var list = new List<Diff>();
+            foreach (var it in p.Items)
+            {
+                var now = Current(it);
+                if (!Same(it, now)) list.Add(new Diff { Label = it.Label, Now = Show(now), Want = Show(it), Restart = it.IsService });
+            }
+            if (p.PowerPlan != null && !string.Equals(p.PowerPlan, ActivePlan(), StringComparison.OrdinalIgnoreCase))
+                list.Add(new Diff { Label = "Power plan", Now = "other", Want = p.PowerPlan });
+            if (p.MemoryCompression.HasValue && p.MemoryCompression.Value != MemoryCompressionOn())
+                list.Add(new Diff { Label = "Memory compression", Now = MemoryCompressionOn() ? "on" : "off", Want = p.MemoryCompression.Value ? "on" : "off", Restart = true });
+            return list;
+        }
+
+        // current values of everything the given profiles touch, as a new profile
+        public static TweakProfile Capture(string name, string description, IEnumerable<TweakProfile> from)
+        {
+            var cap = new TweakProfile { Name = name, Description = description };
+            var seen = new HashSet<string>();
+            bool plan = false, mc = false;
+            foreach (var p in from)
+            {
+                foreach (var it in p.Items) if (seen.Add(it.Id)) { var now = Current(it); if (now.Kind == "other" || now.Kind == "unreadable") continue; cap.Items.Add(now); }
+                plan |= p.PowerPlan != null; mc |= p.MemoryCompression.HasValue;
+            }
+            if (plan) cap.PowerPlan = ActivePlan();
+            if (mc) cap.MemoryCompression = MemoryCompressionOn();
+            return cap;
+        }
+
+        // ---- runs in the elevated copy (--apply-profile <file> <result file>)
+        public static int ApplyElevated(string file, string resultFile)
+        {
+            var log = new StringBuilder(); int fails = 0;
+            try
+            {
+                var p = Load(file);
+                // back up what's there now, so this switch can be undone
+                var backup = Capture("Before " + p.Name + " (" + DateTime.Now.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) + ")", "Saved automatically before switching to " + p.Name + ".", new[] { p });
+                string bfile = Path.Combine(Path.GetDirectoryName(file), "backups", DateTime.Now.ToString("yyyy-MM-dd HHmmss", CultureInfo.InvariantCulture) + " before " + Safe(p.Name) + ".json");
+                Save(backup, bfile);
+                int changed = 0; bool restart = false;
+                foreach (var it in p.Items)
+                {
+                    if (Same(it, Current(it))) continue;
+                    try { Write(it); changed++; restart |= it.IsService; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't set " + it.Label + ": " + ex.Message); }
+                }
+                if (p.PowerPlan != null && !string.Equals(p.PowerPlan, ActivePlan(), StringComparison.OrdinalIgnoreCase))
+                    try { Run("powercfg.exe", "/setactive " + p.PowerPlan); changed++; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't switch power plan (" + p.PowerPlan + "): " + ex.Message); }
+                if (p.MemoryCompression.HasValue && p.MemoryCompression.Value != MemoryCompressionOn())
+                    try { Run("powershell.exe", "-NoProfile -NonInteractive -Command \"" + (p.MemoryCompression.Value ? "Enable" : "Disable") + "-MMAgent -MemoryCompression\""); changed++; restart = true; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't change memory compression: " + ex.Message); }
+                log.Insert(0, "changed=" + changed + "\nrestart=" + (restart ? 1 : 0) + "\n");
+            }
+            catch (Exception ex) { fails++; log.AppendLine(ex.Message); }
+            try { File.WriteAllText(resultFile, log.ToString()); } catch { }
+            return fails;
+        }
+
+        public static string Safe(string s) { foreach (var c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '-'); return s; }
+
+        // starts the elevated copy and reports back on the UI thread
+        public static void Apply(Control ui, TweakProfile p, Action<string, bool> done)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg; bool ok = false;
+                string result = Path.GetTempFileName();
+                try
+                {
+                    var psi = new ProcessStartInfo(Application.ExecutablePath, "--apply-profile \"" + p.FilePath + "\" \"" + result + "\"") { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (!proc.WaitForExit(120000)) msg = "Windows is taking a long time; check again in a moment.";
+                        else
+                        {
+                            var lines = File.Exists(result) ? File.ReadAllLines(result) : new string[0];
+                            string changed = lines.Where(l => l.StartsWith("changed=")).Select(l => l.Substring(8)).FirstOrDefault() ?? "0";
+                            bool restart = lines.Contains("restart=1");
+                            var errors = lines.Where(l => !l.StartsWith("changed=") && !l.StartsWith("restart=") && l.Trim().Length > 0).ToList();
+                            ok = proc.ExitCode == 0;
+                            msg = (ok ? "Switched to " : "Partly switched to ") + p.Name + ": " + changed + (changed == "1" ? " setting" : " settings") + " changed.";
+                            if (restart) msg += " Restart for service and memory changes to take effect.";
+                            if (errors.Count > 0) msg += "\n" + string.Join("\n", errors.Take(3));
+                        }
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex) { msg = ex.NativeErrorCode == 1223 ? "Cancelled. Switching profiles needs your OK (admin)." : "Couldn't switch: " + ex.Message; }
+                catch (Exception ex) { msg = "Couldn't switch: " + ex.Message; }
+                try { File.Delete(result); } catch { }
+                try { ui.BeginInvoke((Action)(() => done(msg, ok))); } catch { }
+            });
+        }
+
+        // --check-profiles <out file>: plain-text report of every profile against this PC (no admin, changes nothing)
+        public static int Check(string outFile)
+        {
+            var b = new StringBuilder();
+            foreach (var p in LoadAll())
+            {
+                var d = Differences(p);
+                b.AppendLine(p.Name + ": " + (d.Count == 0 ? "matches this PC" : d.Count + " differences"));
+                foreach (var x in d) b.AppendLine("  " + x.Label + ": " + x.Now + " -> " + x.Want);
+            }
+            File.WriteAllText(outFile, b.ToString());
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU overclock profiles (AMD)
+    // JSON files in profiles\gpu, applied through AMD's ADLX library (amdadlx64.dll, installed with the
+    // Radeon driver) - the same settings Adrenalin's Performance > Tuning page changes.
+    class GpuProfile
+    {
+        public string Name = "", Description = "", FilePath;
+        public bool Factory;
+        public int? ClockOffset, VoltageOffset, VramMax, PowerLimit, MemTiming;   // MemTiming: 0 default, 1 fast
+        public List<int[]> Fan;   // [temperature C, speed %]
+    }
+
+    class GpuState
+    {
+        public bool AtFactory;
+        public int ClockOffset, VoltageOffset, VramMax, PowerLimit, MemTiming;
+        public List<int[]> Fan = new List<int[]>();
+        public string Gpu = "";
+        public override string ToString()
+        {
+            return Gpu + ": " + (AtFactory ? "factory settings" : "clock " + (ClockOffset >= 0 ? "+" : "") + ClockOffset + " MHz, " + VoltageOffset + " mV, VRAM " + VramMax + " MHz" + (MemTiming == 1 ? " fast timing" : "") + ", power " + (PowerLimit >= 0 ? "+" : "") + PowerLimit + "%")
+                + "; fan " + string.Join(" ", Fan.Select(f => f[0] + "C:" + f[1] + "%"));
+        }
+    }
+
+    sealed class Adlx : IDisposable
+    {
+        [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibrary(string n);
+        [DllImport("kernel32", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr h, string n);
+        [StructLayout(LayoutKind.Sequential)] struct Range { public int Min, Max, Step; }
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int QueryFullVersion(out ulong v);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int InitFn(ulong v, out IntPtr sys);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int TermFn();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int PtrOut(IntPtr s, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IntOut(IntPtr s, out int v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IntIn(IntPtr s, int v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ByteOut(IntPtr s, out byte v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QI(IntPtr s, [MarshalAs(UnmanagedType.LPWStr)] string iid, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuByteOut(IntPtr s, IntPtr gpu, out byte v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuPtrOut(IntPtr s, IntPtr gpu, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuIn(IntPtr s, IntPtr gpu);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int AtOut(IntPtr s, uint i, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint UintRet(IntPtr s);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int LongRet(IntPtr s);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ListErrOut(IntPtr s, IntPtr list, out int err);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ListIn(IntPtr s, IntPtr list);
+
+        static T V<T>(IntPtr obj, int i) where T : class
+        {
+            IntPtr vt = Marshal.ReadIntPtr(obj);
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, i * IntPtr.Size), typeof(T));
+        }
+        static void Rel(IntPtr o) { if (o != IntPtr.Zero) V<LongRet>(o, 1)(o); }
+        static IntPtr Q(IntPtr o, string iid) { IntPtr p; return o != IntPtr.Zero && V<QI>(o, 2)(o, iid, out p) == 0 ? p : IntPtr.Zero; }
+        static readonly string[] Results = { "OK", "already enabled", "already initialized", "failed", "invalid value", "bad version", "unknown interface", "terminated", "driver init error", "not found", "invalid object", "orphan objects", "not supported", "pending", "GPU inactive", "GPU in use", "timed out", "not active", "reset needed" };
+        static void Ok(int r, string what) { if (r != 0) throw new Exception(what + ": " + (r >= 0 && r < Results.Length ? Results[r] : "error " + r)); }
+
+        static readonly object gate = new object();
+        IntPtr dll, sys, gpus, gpu, tun, gfx, vram, power, fan;
+        TermFn term;
+        string name = "";
+
+        public Adlx()
+        {
+            Monitor.Enter(gate);
+            try
+            {
+                dll = LoadLibrary("amdadlx64.dll");
+                if (dll == IntPtr.Zero) throw new Exception("AMD's ADLX library isn't installed (it comes with the Radeon driver)");
+                var qv = (QueryFullVersion)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXQueryFullVersion"), typeof(QueryFullVersion));
+                var init = (InitFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXInitialize"), typeof(InitFn));
+                term = (TermFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXTerminate"), typeof(TermFn));
+                ulong ver; Ok(qv(out ver), "ADLX version");
+                Ok(init(ver, out sys), "ADLX start");
+                Ok(V<PtrOut>(sys, 1)(sys, out gpus), "GPU list");
+                if (V<UintRet>(gpus, 3)(gpus) == 0) throw new Exception("no AMD GPU found");
+                Ok(V<AtOut>(gpus, 11)(gpus, 0, out gpu), "GPU");
+                IntPtr np; if (V<PtrOut>(gpu, 7)(gpu, out np) == 0) name = Marshal.PtrToStringAnsi(np);
+                Ok(V<PtrOut>(sys, 8)(sys, out tun), "tuning services");
+                IntPtr i;
+                if (V<GpuPtrOut>(tun, 14)(tun, gpu, out i) == 0) { gfx = Q(i, "IADLXManualGraphicsTuning2"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 15)(tun, gpu, out i) == 0) { vram = Q(i, "IADLXManualVRAMTuning2"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 17)(tun, gpu, out i) == 0) { power = Q(i, "IADLXManualPowerTuning"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 16)(tun, gpu, out i) == 0) { fan = Q(i, "IADLXManualFanTuning"); Rel(i); }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        public void Dispose()
+        {
+            foreach (var p in new[] { fan, power, vram, gfx, tun, gpu, gpus }) try { Rel(p); } catch { }
+            fan = power = vram = gfx = tun = gpu = gpus = IntPtr.Zero;
+            try { if (sys != IntPtr.Zero && term != null) term(); } catch { }
+            sys = IntPtr.Zero;
+            if (Monitor.IsEntered(gate)) Monitor.Exit(gate);
+        }
+
+        public GpuState Read()
+        {
+            var s = new GpuState { Gpu = name };
+            byte b; if (V<GpuByteOut>(tun, 4)(tun, gpu, out b) == 0) s.AtFactory = b != 0;
+            int v;
+            if (gfx != IntPtr.Zero) { if (V<IntOut>(gfx, 7)(gfx, out v) == 0) s.ClockOffset = v; if (V<IntOut>(gfx, 10)(gfx, out v) == 0) s.VoltageOffset = v; }
+            if (vram != IntPtr.Zero && V<IntOut>(vram, 8)(vram, out v) == 0) s.VramMax = v;
+            if (vram != IntPtr.Zero && V<IntOut>(vram, 5)(vram, out v) == 0) s.MemTiming = v;
+            if (power != IntPtr.Zero && V<IntOut>(power, 4)(power, out v) == 0) s.PowerLimit = v;
+            if (fan != IntPtr.Zero)
+            {
+                IntPtr list;
+                if (V<PtrOut>(fan, 4)(fan, out list) == 0)
+                {
+                    uint n = V<UintRet>(list, 3)(list);
+                    for (uint k = 0; k < n; k++)
+                    {
+                        IntPtr st; if (V<AtOut>(list, 11)(list, k, out st) != 0) continue;
+                        int sp, te; V<IntOut>(st, 3)(st, out sp); V<IntOut>(st, 5)(st, out te);
+                        s.Fan.Add(new[] { te, sp }); Rel(st);
+                    }
+                    Rel(list);
+                }
+            }
+            return s;
+        }
+
+        public void Apply(GpuProfile p)
+        {
+            if (p.Factory) { Ok(V<GpuIn>(tun, 5)(tun, gpu), "reset to factory"); return; }
+            if (p.ClockOffset.HasValue) { if (gfx == IntPtr.Zero) throw new Exception("clock tuning isn't available"); Ok(V<IntIn>(gfx, 8)(gfx, p.ClockOffset.Value), "clock offset " + p.ClockOffset.Value); }
+            if (p.VoltageOffset.HasValue) { if (gfx == IntPtr.Zero) throw new Exception("voltage tuning isn't available"); Ok(V<IntIn>(gfx, 11)(gfx, p.VoltageOffset.Value), "voltage offset " + p.VoltageOffset.Value); }
+            if (p.MemTiming.HasValue) { if (vram == IntPtr.Zero) throw new Exception("VRAM tuning isn't available"); Ok(V<IntIn>(vram, 6)(vram, p.MemTiming.Value), "memory timing"); }
+            if (p.VramMax.HasValue) { if (vram == IntPtr.Zero) throw new Exception("VRAM tuning isn't available"); Ok(V<IntIn>(vram, 9)(vram, p.VramMax.Value), "VRAM " + p.VramMax.Value); }
+            if (p.PowerLimit.HasValue) { if (power == IntPtr.Zero) throw new Exception("power tuning isn't available"); Ok(V<IntIn>(power, 5)(power, p.PowerLimit.Value), "power limit " + p.PowerLimit.Value); }
+            if (p.Fan != null && p.Fan.Count > 0)
+            {
+                if (fan == IntPtr.Zero) throw new Exception("fan tuning isn't available");
+                IntPtr list; Ok(V<PtrOut>(fan, 5)(fan, out list), "fan curve");
+                try
+                {
+                    uint n = V<UintRet>(list, 3)(list);
+                    if (n != p.Fan.Count) throw new Exception("fan curve needs " + n + " points, the profile has " + p.Fan.Count);
+                    for (uint k = 0; k < n; k++)
+                    {
+                        IntPtr st; Ok(V<AtOut>(list, 11)(list, k, out st), "fan point");
+                        try { Ok(V<IntIn>(st, 6)(st, p.Fan[(int)k][0]), "fan temperature"); Ok(V<IntIn>(st, 4)(st, p.Fan[(int)k][1]), "fan speed"); }
+                        finally { Rel(st); }
+                    }
+                    int bad; int r = V<ListErrOut>(fan, 6)(fan, list, out bad);
+                    if (r != 0) throw new Exception("fan curve point " + (bad + 1) + " isn't allowed");
+                    Ok(V<ListIn>(fan, 7)(fan, list), "fan curve");
+                }
+                finally { Rel(list); }
+            }
+        }
+    }
+
+    static class GpuProfiles
+    {
+        public static string Dir { get { return Path.Combine(Profiles.Dir, "gpu"); } }
+
+        public static List<GpuProfile> LoadAll()
+        {
+            var list = new List<GpuProfile>();
+            try
+            {
+                if (Directory.Exists(Dir))
+                    foreach (var f in Directory.GetFiles(Dir, "*.json"))
+                        try { list.Add(Load(f)); } catch (Exception ex) { Sampler.Log("gpu profile " + f + ": " + ex.Message); }
+            }
+            catch { }
+            list.Sort((a, b) => a.Factory != b.Factory ? (a.Factory ? -1 : 1) : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return list;
+        }
+
+        static int? Int(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null ? (int?)Convert.ToInt32(v, CultureInfo.InvariantCulture) : null; }
+
+        public static GpuProfile Load(string file)
+        {
+            var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+            object o;
+            var p = new GpuProfile { FilePath = file, Name = d.TryGetValue("name", out o) ? Convert.ToString(o) : Path.GetFileNameWithoutExtension(file), Description = d.TryGetValue("description", out o) ? Convert.ToString(o) : "" };
+            p.Factory = d.TryGetValue("factory", out o) && o is bool && (bool)o;
+            p.ClockOffset = Int(d, "clockOffset"); p.VoltageOffset = Int(d, "voltageOffset"); p.VramMax = Int(d, "vramMaxMHz"); p.PowerLimit = Int(d, "powerLimit");
+            if (d.TryGetValue("memoryTiming", out o) && o != null) { var t = Convert.ToString(o).ToLowerInvariant(); p.MemTiming = t.StartsWith("fast") ? 1 : t == "default" ? 0 : (int?)null; }
+            if (d.TryGetValue("fanCurve", out o) && o is object[])
+                p.Fan = ((object[])o).Select(pt => ((object[])pt).Select(x => Convert.ToInt32(x, CultureInfo.InvariantCulture)).ToArray()).ToList();
+            return p;
+        }
+
+        public static bool Matches(GpuProfile p, GpuState s)
+        {
+            if (p.Factory) return s.AtFactory;
+            if (s.AtFactory) return false;
+            if (p.ClockOffset.HasValue && p.ClockOffset.Value != s.ClockOffset) return false;
+            if (p.VoltageOffset.HasValue && p.VoltageOffset.Value != s.VoltageOffset) return false;
+            if (p.VramMax.HasValue && p.VramMax.Value != s.VramMax) return false;
+            if (p.PowerLimit.HasValue && p.PowerLimit.Value != s.PowerLimit) return false;
+            if (p.MemTiming.HasValue && p.MemTiming.Value != s.MemTiming) return false;
+            if (p.Fan != null && p.Fan.Count == s.Fan.Count)
+                for (int i = 0; i < p.Fan.Count; i++) if (p.Fan[i][0] != s.Fan[i][0] || p.Fan[i][1] != s.Fan[i][1]) return false;
+            return true;
+        }
+
+        public static string Describe(GpuProfile p)
+        {
+            if (p.Factory) return "AMD factory settings";
+            var parts = new List<string>();
+            if (p.ClockOffset.HasValue) parts.Add("clock " + (p.ClockOffset.Value >= 0 ? "+" : "") + p.ClockOffset.Value + " MHz");
+            if (p.VoltageOffset.HasValue) parts.Add(p.VoltageOffset.Value + " mV");
+            if (p.VramMax.HasValue) parts.Add("VRAM " + p.VramMax.Value + " MHz");
+            if (p.MemTiming.HasValue) parts.Add(p.MemTiming.Value == 1 ? "fast VRAM timing" : "default VRAM timing");
+            if (p.PowerLimit.HasValue) parts.Add("power " + (p.PowerLimit.Value >= 0 ? "+" : "") + p.PowerLimit.Value + "%");
+            if (p.Fan != null) parts.Add("fan curve up to " + p.Fan.Last()[1] + "% at " + p.Fan.Last()[0] + "°C");
+            return string.Join(", ", parts);
+        }
+
+        // AMD's library crashes if it is started a second time in one process, and a crash in it
+        // must never take the strip down, so every GPU action runs in a short-lived child process.
+        static string RunChild(string args, int timeoutMs)
+        {
+            string outFile = Path.Combine(Path.GetTempPath(), "um-gpu-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath, args + " \"" + outFile + "\"") { UseShellExecute = false, CreateNoWindow = true };
+                using (var pr = Process.Start(psi))
+                {
+                    if (!pr.WaitForExit(timeoutMs)) { try { pr.Kill(); } catch { } throw new Exception("the AMD driver didn't answer in time"); }
+                    if (!File.Exists(outFile)) throw new Exception("AMD's driver library crashed (code 0x" + pr.ExitCode.ToString("X") + ")");
+                }
+                return File.ReadAllText(outFile);
+            }
+            finally { try { File.Delete(outFile); } catch { } }
+        }
+
+        static Dictionary<string, string> Lines(string text)
+        {
+            var d = new Dictionary<string, string>();
+            foreach (var l in text.Split('\n')) { int i = l.IndexOf('='); if (i > 0) d[l.Substring(0, i).Trim()] = l.Substring(i + 1).TrimEnd('\r'); }
+            return d;
+        }
+
+        static string StateText(GpuState s)
+        {
+            return "gpu=" + s.Gpu + "\nfactory=" + (s.AtFactory ? 1 : 0) + "\nclock=" + s.ClockOffset + "\nvolt=" + s.VoltageOffset + "\nvram=" + s.VramMax +
+                "\npower=" + s.PowerLimit + "\ntiming=" + s.MemTiming + "\nfan=" + string.Join(";", s.Fan.Select(f => f[0] + "," + f[1])) + "\n";
+        }
+
+        static GpuState ParseState(Dictionary<string, string> d)
+        {
+            Func<string, int> n = k => { string v; int x; return d.TryGetValue(k, out v) && int.TryParse(v, out x) ? x : 0; };
+            var s = new GpuState { Gpu = d.ContainsKey("gpu") ? d["gpu"] : "", AtFactory = n("factory") == 1, ClockOffset = n("clock"), VoltageOffset = n("volt"), VramMax = n("vram"), PowerLimit = n("power"), MemTiming = n("timing") };
+            string fan; if (d.TryGetValue("fan", out fan) && fan.Length > 0)
+                foreach (var pt in fan.Split(';')) { var a = pt.Split(','); int t, sp; if (a.Length == 2 && int.TryParse(a[0], out t) && int.TryParse(a[1], out sp)) s.Fan.Add(new[] { t, sp }); }
+            return s;
+        }
+
+        public static GpuState Read()
+        {
+            var d = Lines(RunChild("--gpu-read", 15000));
+            if (d.ContainsKey("error")) throw new Exception(d["error"]);
+            return ParseState(d);
+        }
+
+        public static string Apply(GpuProfile p, out bool ok)
+        {
+            ok = false;
+            var d = Lines(RunChild("--gpu-apply \"" + p.FilePath + "\"", 30000));
+            if (d.ContainsKey("error")) return "GPU: couldn't apply " + p.Name + ": " + d["error"];
+            var s = ParseState(d);
+            ok = Matches(p, s);
+            return ok ? "GPU: " + p.Name + " applied (" + Describe(p) + ")." : "GPU: " + p.Name + " sent, but the driver now reports " + s + ".";
+        }
+
+        // child side: --gpu-read <out>
+        public static int ChildRead(string outFile)
+        {
+            string text;
+            try { using (var a = new Adlx()) text = StateText(a.Read()); }
+            catch (Exception ex) { text = "error=" + ex.Message.Replace('\n', ' ') + "\n"; }
+            File.WriteAllText(outFile, text);
+            return 0;
+        }
+
+        // child side: --gpu-apply <profile file> <out>
+        public static int ChildApply(string file, string outFile)
+        {
+            string text;
+            try
+            {
+                var p = Load(file);
+                using (var a = new Adlx()) { a.Apply(p); Thread.Sleep(300); text = StateText(a.Read()); }
+                Sampler.Log("gpu profile applied: " + p.Name);
+            }
+            catch (Exception ex) { text = "error=" + ex.Message.Replace('\n', ' ') + "\n"; }
+            File.WriteAllText(outFile, text);
+            return 0;
+        }
+
+        // --gpu-status <out file>: read-only human report (for testing)
+        public static int Status(string outFile)
+        {
+            var b = new StringBuilder();
+            try
+            {
+                GpuState s; using (var a = new Adlx()) s = a.Read();
+                b.AppendLine(s.ToString());
+                foreach (var p in LoadAll()) b.AppendLine((Matches(p, s) ? "[x] " : "[ ] ") + p.Name + ": " + Describe(p));
+            }
+            catch (Exception ex) { b.AppendLine("Error: " + ex.Message); }
+            File.WriteAllText(outFile, b.ToString());
+            return 0;
+        }
+    }
+
+    // tiny "type a name" dialog
+    static class Ask
+    {
+        public static string Text(IWin32Window owner, string title, string prompt, string value)
+        {
+            using (var f = new Form { Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(Program.S(360), Program.S(120)), TopMost = true })
+            {
+                var l = new Label { Text = prompt, Left = Program.S(12), Top = Program.S(12), Width = Program.S(336) };
+                var t = new TextBox { Text = value, Left = Program.S(12), Top = Program.S(36), Width = Program.S(336) };
+                var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Left = Program.S(192), Top = Program.S(76), Width = Program.S(75) };
+                var no = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Left = Program.S(273), Top = Program.S(76), Width = Program.S(75) };
+                f.Controls.AddRange(new Control[] { l, t, ok, no }); f.AcceptButton = ok; f.CancelButton = no;
+                return f.ShowDialog(owner) == DialogResult.OK && t.Text.Trim().Length > 0 ? t.Text.Trim() : null;
+            }
+        }
+    }
+
     class Slider : Control
     {
         public int Min, Max = 100, Value;
@@ -2789,7 +4532,7 @@ namespace UsageMonitor
         {
             var p = Page("design");
             p.Controls.Add(Head("Design"));
-            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design."));
+            p.Controls.Add(Note("How the strip looks on the taskbar. Colours and text size below apply to every design.\nTip: right-click the strip and pick Design to switch without opening Settings."));
             var grid = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, MaximumSize = new Size(S(560), 0), Width = S(560), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = T.Bg, Margin = new Padding(0, S(4), 0, S(4)) };
             foreach (var d in Settings.Designs)
             {
@@ -2928,7 +4671,7 @@ namespace UsageMonitor
         {
             var p = Page("general");
             p.Controls.Add(Head("Position"));
-            p.Controls.Add(Note("Drag the strip along the taskbar to move it. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
+            p.Controls.Add(Note("Drag the strip along the taskbar to move it, including onto another screen's taskbar. If it ends up somewhere awkward, put it back next to the clock. This happens straight away, no need to save."));
             var back = new HdrButton("Reset position") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, S(4), 0, S(6)) };
             var backFlash = new System.Windows.Forms.Timer { Interval = 1600 };
             backFlash.Tick += (s, e) => { backFlash.Stop(); back.Text = "Reset position"; back.Invalidate(); };
@@ -2939,6 +4682,15 @@ namespace UsageMonitor
                 back.Text = "Moved back  ✓"; back.Invalidate(); backFlash.Stop(); backFlash.Start();
             };
             p.Controls.Add(back);
+            var other = new HdrButton("Other screen") { Toggle = true, Selected = true, SelBack = T.Accent, SelFore = T.Dark ? Color.FromArgb(10, 10, 12) : Color.White, Font = new Font("Segoe UI Semibold", 9.5f), Size = new Size(S(160), S(34)), Margin = new Padding(0, 0, 0, S(4)) };
+            var otherLbl = Note("");
+            other.Click += (s, e) =>
+            {
+                bool ok = bar.MoveScreen();
+                if (ok) { w.ScreenName = Program.Cfg.ScreenName; w.OffsetX = Program.Cfg.OffsetX; Changed(); }
+                otherLbl.Text = ok ? "" : BarForm.NoOtherTaskbar;
+            };
+            p.Controls.Add(other); p.Controls.Add(otherLbl);
 
             p.Controls.Add(Head("Memory"));
             p.Controls.Add(Note("Clears Windows' standby cache and trims every app's memory, like RAMMap's \u201cEmpty Standby List\u201d and \u201cEmpty Working Sets\u201d. Windows asks for admin permission each time. Apps can feel a little slower for a moment while they reload what they need."));
