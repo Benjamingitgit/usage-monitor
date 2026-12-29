@@ -44,6 +44,11 @@ namespace UsageMonitor
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             if (args.Length > 0 && args[0] == "--purge-memory") { Environment.Exit(MemoryTool.Purge()); return; }
+            if (args.Length > 2 && args[0] == "--apply-profile") { Environment.Exit(Profiles.ApplyElevated(args[1], args[2])); return; }
+            if (args.Length > 1 && args[0] == "--check-profiles") { Environment.Exit(Profiles.Check(args[1])); return; }
+            if (args.Length > 1 && args[0] == "--gpu-status") { Environment.Exit(GpuProfiles.Status(args[1])); return; }
+            if (args.Length > 1 && args[0] == "--gpu-read") { Environment.Exit(GpuProfiles.ChildRead(args[1])); return; }
+            if (args.Length > 2 && args[0] == "--gpu-apply") { Environment.Exit(GpuProfiles.ChildApply(args[1], args[2])); return; }
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--snapshot") SnapshotDir = args[i + 1];
             bool created;
             var mtx = new Mutex(true, SnapshotDir != null ? "UsageMonitor_Snap" : "UsageMonitor_SingleInstance", out created);
@@ -374,6 +379,9 @@ namespace UsageMonitor
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
         [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out int processId);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
@@ -1170,6 +1178,9 @@ namespace UsageMonitor
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Home
             };
+            // agy's own update check spawns a separate updater with a visible console window (it popped up
+            // every few minutes). Only "true" is accepted; agy still updates itself when you use it directly.
+            psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
             using (var p = Process.Start(psi))
             {
                 var outTask = p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync();
@@ -1593,6 +1604,10 @@ namespace UsageMonitor
         Font fText, fGlyph;
         readonly StringFormat sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap };
         readonly ContextMenuStrip menu;
+        readonly System.Windows.Forms.Timer menuGuard;
+        IntPtr menuFront;      // the window in front when the menu opened
+        bool gpuReading;
+        Action<GpuState, string> gpuFill;   // updates the GPU menu that's showing now
         bool hover, down, moved; Point downPt; int downLeft;
         DateTime detailHiddenAt = DateTime.MinValue;
         int snapTicks;
@@ -1617,6 +1632,15 @@ namespace UsageMonitor
             }
             designs.DropDownOpening += (s, e) => { foreach (ToolStripMenuItem it in designs.DropDownItems) it.Checked = (string)it.Tag == Program.Cfg.Design; };
             menu.Items.Add(designs);
+            // tweak profiles (Stock / Gaming / ...), filled each time the menu opens
+            var profs = new ToolStripMenuItem("Profiles");
+            profs.DropDownItems.Add("…");
+            profs.DropDownOpening += (s, e) => FillProfiles(profs);
+            menu.Items.Add(profs);
+            var gpuMenu = new ToolStripMenuItem("GPU overclock");
+            gpuMenu.DropDownItems.Add("…");
+            gpuMenu.DropDownOpening += (s, e) => FillGpu(gpuMenu);
+            menu.Items.Add(gpuMenu);
             menu.Items.Add("Settings…", null, (s, e) => OpenSettings());
             menu.Items.Add("Free up memory (like RAMMap)", null, (s, e) =>
                 MemoryTool.Run(this, (msg, ok) => tray.ShowBalloonTip(6000, "Usage Monitor", msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning)));
@@ -1629,10 +1653,157 @@ namespace UsageMonitor
             menu.Items.Add("Exit", null, (s, e) => { tray.Visible = false; Application.Exit(); });
             tray = new NotifyIcon { Icon = Draw.MakeIcon(), Text = Program.AppName, Visible = Program.SnapshotDir == null, ContextMenuStrip = menu };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ToggleDetail(null); };
+            menuGuard = new System.Windows.Forms.Timer { Interval = 40 };
+            menuGuard.Tick += (s, e) => GuardMenu();
+            menu.Opened += (s, e) => { menuFront = Native.GetForegroundWindow(); MousePressed(); menuGuard.Start(); };
+            menu.Closed += (s, e) => menuGuard.Stop();
             timer = new System.Windows.Forms.Timer { Interval = Program.Cfg.Interval };
             timer.Tick += (s, e) => Tick();
             Bounds = new Rectangle(-3000, -3000, 10, 10);
             TaskbarProbe.Start();
+        }
+
+        // The strip never takes focus, so Windows may not tell its menu about clicks elsewhere and it
+        // would stay open. While it's open, close it on a press outside it or when another app comes forward.
+        void GuardMenu()
+        {
+            if (!menu.Visible) { menuGuard.Stop(); return; }
+            IntPtr fg = Native.GetForegroundWindow(); int pid = 0;
+            if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out pid);
+            bool switched = fg != IntPtr.Zero && fg != menuFront && pid != Process.GetCurrentProcess().Id;
+            if (switched || (MousePressed() && !InMenu(menu, Cursor.Position))) menu.Close(ToolStripDropDownCloseReason.AppClicked);
+        }
+
+        // any mouse button down now, or pressed since the last call
+        static bool MousePressed()
+        {
+            bool any = false;
+            foreach (int vk in new[] { 1, 2, 4 }) any |= Native.GetAsyncKeyState(vk) != 0;
+            return any;
+        }
+
+        static bool InMenu(ToolStripDropDown d, Point p)
+        {
+            if (d.Visible && d.Bounds.Contains(p)) return true;
+            foreach (ToolStripItem i in d.Items)
+            {
+                var m = i as ToolStripDropDownItem;
+                if (m != null && m.HasDropDownItems && m.DropDown.Visible && InMenu(m.DropDown, p)) return true;
+            }
+            return false;
+        }
+
+        void Note(string msg, bool ok) { tray.ShowBalloonTip(8000, Program.AppName, msg, ok ? ToolTipIcon.Info : ToolTipIcon.Warning); }
+
+        void FillProfiles(ToolStripMenuItem root)
+        {
+            root.DropDownItems.Clear();
+            var all = Profiles.LoadAll();
+            foreach (var p in all)
+            {
+                var prof = p;
+                int diffs = Profiles.Differences(p).Count;
+                var it = new ToolStripMenuItem(p.Name + (diffs == 0 ? "" : "   (" + diffs + " to change)")) { Checked = diffs == 0, ToolTipText = p.Description };
+                it.Click += (s, e) => SwitchProfile(prof);
+                root.DropDownItems.Add(it);
+            }
+            if (all.Count == 0) root.DropDownItems.Add(new ToolStripMenuItem("No profiles yet") { Enabled = false });
+            root.DropDownItems.Add(new ToolStripSeparator());
+            string last = Profiles.NewestBackup();
+            var undo = new ToolStripMenuItem("Undo last switch") { Enabled = last != null };
+            if (last != null)
+            {
+                undo.ToolTipText = "Puts back the values saved before: " + Path.GetFileNameWithoutExtension(last);
+                undo.Click += (s, e) => { try { SwitchProfile(Profiles.Load(last)); } catch (Exception ex) { Note("Couldn't read the backup: " + ex.Message, false); } };
+            }
+            root.DropDownItems.Add(undo);
+            var save = new ToolStripMenuItem("Save current settings as a profile…") { Enabled = all.Count > 0, ToolTipText = "Records today's value of every setting the other profiles change" };
+            save.Click += (s, e) =>
+            {
+                string name = Ask.Text(this, Program.AppName, "Name for the new profile:", "My settings " + DateTime.Now.ToString("d MMM", CultureInfo.InvariantCulture));
+                if (name == null) return;
+                try
+                {
+                    var cap = Profiles.Capture(name, "Saved from this PC on " + DateTime.Now.ToString("d MMM yyyy HH:mm", CultureInfo.InvariantCulture) + ".", Profiles.LoadAll());
+                    Profiles.Save(cap, Path.Combine(Profiles.Dir, Profiles.Safe(name) + ".json"));
+                    Note("Saved profile " + name + " (" + cap.Items.Count + " settings).", true);
+                }
+                catch (Exception ex) { Note("Couldn't save: " + ex.Message, false); }
+            };
+            root.DropDownItems.Add(save);
+            root.DropDownItems.Add("Open profiles folder", null, (s, e) =>
+            {
+                try { Directory.CreateDirectory(Profiles.Dir); Process.Start("explorer.exe", "\"" + Profiles.Dir + "\""); } catch { }
+            });
+        }
+
+        void FillGpu(ToolStripMenuItem root)
+        {
+            root.DropDownItems.Clear();
+            var all = GpuProfiles.LoadAll(); var items = new List<ToolStripMenuItem>();
+            foreach (var p in all)
+            {
+                var prof = p;
+                var it = new ToolStripMenuItem(p.Name) { ToolTipText = GpuProfiles.Describe(p) + (p.Description.Length > 0 ? "\n" + p.Description : "") };
+                it.Click += (s, e) => SwitchGpu(prof);
+                root.DropDownItems.Add(it); items.Add(it);
+            }
+            if (all.Count == 0) root.DropDownItems.Add(new ToolStripMenuItem("No GPU profiles yet") { Enabled = false });
+            root.DropDownItems.Add(new ToolStripSeparator());
+            var status = new ToolStripMenuItem("Reading the GPU…") { Enabled = false };
+            root.DropDownItems.Add(status);
+            root.DropDownItems.Add("Open GPU profiles folder", null, (s, e) =>
+            {
+                try { Directory.CreateDirectory(GpuProfiles.Dir); Process.Start("explorer.exe", "\"" + GpuProfiles.Dir + "\""); } catch { }
+            });
+
+            // the driver takes about a second to answer, so ask in the background: the menu must not freeze
+            gpuFill = (now, err) =>
+            {
+                if (status.IsDisposed) return;
+                for (int i = 0; i < items.Count; i++) { items[i].Checked = now != null && GpuProfiles.Matches(all[i], now); items[i].Enabled = now != null; }
+                status.Text = err != null ? "Can't read the GPU: " + err : "Now: " + now;
+                var dd = root.DropDown; var wa = Screen.FromPoint(dd.Bounds.Location).WorkingArea;
+                if (dd.Visible && dd.Right > wa.Right) dd.Left = Math.Max(wa.Left, wa.Right - dd.Width);
+            };
+            if (gpuReading) return;
+            gpuReading = true;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                GpuState now = null; string err = null;
+                try { now = GpuProfiles.Read(); } catch (Exception ex) { err = ex.Message; }
+                try { BeginInvoke((Action)(() => { gpuReading = false; gpuFill(now, err); })); } catch { gpuReading = false; }
+            });
+        }
+
+        void SwitchGpu(GpuProfile p)
+        {
+            string q = "Switch the GPU to " + p.Name + "?\n\n" + GpuProfiles.Describe(p) + "\n\n" +
+                (p.Factory ? "This resets clocks, voltage, VRAM, power and fan to AMD's defaults." :
+                 "If games crash or the screen goes black with this profile, switch back to Factory (Adrenalin also resets to factory after a driver crash).");
+            if (MessageBox.Show(q, Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg; bool ok = false;
+                try { msg = GpuProfiles.Apply(p, out ok); }
+                catch (Exception ex) { msg = "GPU: couldn't apply " + p.Name + ": " + ex.Message; }
+                try { BeginInvoke((Action)(() => Note(msg, ok))); } catch { }
+            });
+        }
+
+        void SwitchProfile(TweakProfile p)
+        {
+            var d = Profiles.Differences(p);
+            if (d.Count == 0) { Note("Already on " + p.Name + ": nothing to change.", true); return; }
+            var b = new StringBuilder("Switch to " + p.Name + "?\n\n");
+            if (p.Description.Length > 0) b.Append(p.Description).Append("\n\n");
+            b.Append(d.Count).Append(d.Count == 1 ? " change:\n" : " changes:\n");
+            foreach (var x in d) b.Append("•  ").Append(x.Label).Append(":  ").Append(x.Now).Append("  →  ").Append(x.Want).Append('\n');
+            b.Append("\nYour GPU overclock profile is not changed.");
+            b.Append("\nWindows will ask for admin permission. The current values are saved first, so you can undo this from the Profiles menu.");
+            if (d.Any(x => x.Restart)) b.Append("\n\nService and memory changes take effect after a restart.");
+            if (MessageBox.Show(b.ToString(), Program.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Profiles.Apply(this, p, Note);
         }
 
         static Font Pick(float size, params string[] names)
@@ -2553,7 +2724,7 @@ namespace UsageMonitor
                 }
                 else ToggleDetail(null);
             }
-            else if (e.Button == MouseButtons.Right) menu.Show(Cursor.Position);
+            else if (e.Button == MouseButtons.Right) { Native.SetForegroundWindow(Handle); menu.Show(Cursor.Position); }
             base.OnMouseUp(e);
         }
 
@@ -3168,6 +3339,675 @@ namespace UsageMonitor
                 catch (Exception ex) { msg = "Couldn't run: " + ex.Message; }
                 try { ui.BeginInvoke((Action)(() => done(msg, ok))); } catch { }
             });
+        }
+    }
+
+    // ------------------------------------------------------------------ tweak profiles
+    // A profile is a JSON file in %APPDATA%\UsageMonitor\profiles: registry values, service start
+    // types, a power plan and memory compression. Switching runs an elevated copy of the app
+    // (--apply-profile), which first saves the current value of everything it will change into
+    // profiles\backups, so every switch can be undone.
+    class ProfItem
+    {
+        public string Label, Hive, Key, Name, Kind;   // Kind: dword, qword, string, expand, delete
+        public object Value;
+        public bool IsService;
+        public string Id { get { return (Hive + "\\" + Key + "\\" + Name).ToLowerInvariant(); } }
+        public ProfItem Copy() { return (ProfItem)MemberwiseClone(); }
+    }
+
+    class TweakProfile
+    {
+        public string Name = "", Description = "", FilePath;
+        public List<ProfItem> Items = new List<ProfItem>();
+        public string PowerPlan;            // GUID, null = leave alone
+        public bool? MemoryCompression;     // null = leave alone
+    }
+
+    static class Profiles
+    {
+        public static string Dir { get { return Path.Combine(Settings.Dir, "profiles"); } }
+        public static string BackupDir { get { return Path.Combine(Dir, "backups"); } }
+        static readonly string[] StartNames = { "boot", "system", "auto", "manual", "disabled" };
+        const string SvcRoot = @"SYSTEM\CurrentControlSet\Services\";
+
+        // ---- files
+        public static List<TweakProfile> LoadAll()
+        {
+            var list = new List<TweakProfile>();
+            try
+            {
+                if (!Directory.Exists(Dir)) return list;
+                foreach (var f in Directory.GetFiles(Dir, "*.json"))
+                    try { list.Add(Load(f)); } catch (Exception ex) { Sampler.Log("profile " + f + ": " + ex.Message); }
+            }
+            catch { }
+            list.Sort((a, b) => a.Name == "Stock" ? -1 : b.Name == "Stock" ? 1 : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return list;
+        }
+
+        public static string NewestBackup()
+        {
+            try { return Directory.GetFiles(BackupDir, "*.json").OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault(); } catch { return null; }
+        }
+
+        static string Str(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null; }
+
+        public static TweakProfile Load(string file)
+        {
+            var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+            var p = new TweakProfile { FilePath = file, Name = Str(d, "name") ?? Path.GetFileNameWithoutExtension(file), Description = Str(d, "description") ?? "" };
+            object o;
+            if (d.TryGetValue("registry", out o) && o is object[])
+                foreach (Dictionary<string, object> r in (object[])o)
+                {
+                    string full = Str(r, "key") ?? ""; int cut = full.IndexOf('\\');
+                    var it = new ProfItem { Label = Str(r, "label"), Hive = cut < 0 ? full : full.Substring(0, cut), Key = cut < 0 ? "" : full.Substring(cut + 1), Name = Str(r, "name") ?? "" };
+                    object del;
+                    if (r.TryGetValue("delete", out del) && del is bool && (bool)del) it.Kind = "delete";
+                    else { it.Kind = (Str(r, "type") ?? "string").ToLowerInvariant(); r.TryGetValue("value", out it.Value); }
+                    if (it.Label == null) it.Label = it.Name;
+                    p.Items.Add(it);
+                }
+            if (d.TryGetValue("services", out o) && o is Dictionary<string, object>)
+                foreach (var kv in (Dictionary<string, object>)o)
+                {
+                    int start = Array.IndexOf(StartNames, Convert.ToString(kv.Value).ToLowerInvariant());
+                    if (start < 0) throw new Exception("service " + kv.Key + ": use auto, manual or disabled");
+                    p.Items.Add(new ProfItem { Label = "Service " + kv.Key, Hive = "HKLM", Key = SvcRoot + kv.Key, Name = "Start", Kind = "dword", Value = start, IsService = true });
+                }
+            p.PowerPlan = Str(d, "powerPlan");
+            if (d.TryGetValue("memoryCompression", out o) && o is bool) p.MemoryCompression = (bool)o;
+            return p;
+        }
+
+        static string J(string s)
+        {
+            var b = new StringBuilder("\"");
+            foreach (char c in s ?? "")
+                if (c == '"' || c == '\\') b.Append('\\').Append(c);
+                else if (c < ' ') b.Append("\\u").Append(((int)c).ToString("x4"));
+                else b.Append(c);
+            return b.Append('"').ToString();
+        }
+
+        public static void Save(TweakProfile p, string file)
+        {
+            var b = new StringBuilder();
+            b.Append("{\n  \"name\": ").Append(J(p.Name)).Append(",\n  \"description\": ").Append(J(p.Description)).Append(",\n  \"registry\": [\n");
+            var reg = p.Items.Where(i => !i.IsService).ToList();
+            for (int i = 0; i < reg.Count; i++)
+            {
+                var it = reg[i];
+                b.Append("    { \"label\": ").Append(J(it.Label)).Append(", \"key\": ").Append(J(it.Hive + "\\" + it.Key)).Append(", \"name\": ").Append(J(it.Name)).Append(", ");
+                if (it.Kind == "delete") b.Append("\"delete\": true }");
+                else if (it.Kind == "dword" || it.Kind == "qword") b.Append("\"type\": ").Append(J(it.Kind)).Append(", \"value\": ").Append(Convert.ToInt64(it.Value).ToString(CultureInfo.InvariantCulture)).Append(" }");
+                else b.Append("\"type\": ").Append(J(it.Kind)).Append(", \"value\": ").Append(J(Convert.ToString(it.Value))).Append(" }");
+                b.Append(i < reg.Count - 1 ? ",\n" : "\n");
+            }
+            b.Append("  ]");
+            var svc = p.Items.Where(i => i.IsService).ToList();
+            if (svc.Count > 0)
+            {
+                b.Append(",\n  \"services\": {\n");
+                for (int i = 0; i < svc.Count; i++)
+                {
+                    long v = svc[i].Kind == "delete" ? 3 : Convert.ToInt64(svc[i].Value);
+                    b.Append("    ").Append(J(svc[i].Key.Substring(SvcRoot.Length))).Append(": ").Append(J(v >= 0 && v < StartNames.Length ? StartNames[v] : "manual"));
+                    b.Append(i < svc.Count - 1 ? ",\n" : "\n");
+                }
+                b.Append("  }");
+            }
+            if (p.PowerPlan != null) b.Append(",\n  \"powerPlan\": ").Append(J(p.PowerPlan));
+            if (p.MemoryCompression.HasValue) b.Append(",\n  \"memoryCompression\": ").Append(p.MemoryCompression.Value ? "true" : "false");
+            b.Append("\n}\n");
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, b.ToString(), new UTF8Encoding(false));
+        }
+
+        // ---- reading and writing the system
+        static RegistryKey Base(string hive)
+        {
+            RegistryHive h;
+            switch (hive.ToUpperInvariant())
+            {
+                case "HKLM": case "HKEY_LOCAL_MACHINE": h = RegistryHive.LocalMachine; break;
+                case "HKCU": case "HKEY_CURRENT_USER": h = RegistryHive.CurrentUser; break;
+                case "HKU": case "HKEY_USERS": h = RegistryHive.Users; break;
+                default: throw new Exception("unknown registry hive " + hive);
+            }
+            return RegistryKey.OpenBaseKey(h, RegistryView.Registry64);
+        }
+
+        // the item as it is on this PC right now (Kind "delete" when the value isn't there)
+        public static ProfItem Current(ProfItem want)
+        {
+            var now = want.Copy(); now.Kind = "delete"; now.Value = null;
+            try
+            {
+                using (var b = Base(want.Hive)) using (var k = b.OpenSubKey(want.Key))
+                {
+                    object v = k == null ? null : k.GetValue(want.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (v == null) return now;
+                    switch (k.GetValueKind(want.Name))
+                    {
+                        case RegistryValueKind.DWord: now.Kind = "dword"; now.Value = (long)(uint)(int)v; break;
+                        case RegistryValueKind.QWord: now.Kind = "qword"; now.Value = (long)v; break;
+                        case RegistryValueKind.ExpandString: now.Kind = "expand"; now.Value = v; break;
+                        case RegistryValueKind.String: now.Kind = "string"; now.Value = v; break;
+                        default: now.Kind = "other"; now.Value = v; break;
+                    }
+                }
+            }
+            catch { now.Kind = "unreadable"; }
+            return now;
+        }
+
+        public static bool Same(ProfItem want, ProfItem now)
+        {
+            if (want.Kind == "delete" || now.Kind == "delete") return want.Kind == now.Kind;
+            if (want.Kind == "dword" || want.Kind == "qword")
+                try { return (now.Kind == "dword" || now.Kind == "qword") && Convert.ToInt64(want.Value) == Convert.ToInt64(now.Value); } catch { return false; }
+            return (now.Kind == "string" || now.Kind == "expand") && string.Equals(Convert.ToString(want.Value), Convert.ToString(now.Value), StringComparison.Ordinal);
+        }
+
+        public static string Show(ProfItem it)
+        {
+            if (it.Kind == "delete") return "not set";
+            if (it.Kind == "unreadable") return "?";
+            if (it.IsService) { long v = Convert.ToInt64(it.Value); return v >= 0 && v < StartNames.Length ? StartNames[v] : v.ToString(); }
+            return Convert.ToString(it.Value, CultureInfo.InvariantCulture);
+        }
+
+        static void Write(ProfItem it)
+        {
+            using (var b = Base(it.Hive))
+            {
+                if (it.Kind == "delete")
+                {
+                    using (var k = b.OpenSubKey(it.Key, true)) if (k != null) k.DeleteValue(it.Name, false);
+                    return;
+                }
+                using (var k = b.CreateSubKey(it.Key))
+                {
+                    if (k == null) throw new Exception("can't open " + it.Key);
+                    switch (it.Kind)
+                    {
+                        case "dword": k.SetValue(it.Name, unchecked((int)(uint)Convert.ToInt64(it.Value)), RegistryValueKind.DWord); break;
+                        case "qword": k.SetValue(it.Name, Convert.ToInt64(it.Value), RegistryValueKind.QWord); break;
+                        case "expand": k.SetValue(it.Name, Convert.ToString(it.Value), RegistryValueKind.ExpandString); break;
+                        case "string": k.SetValue(it.Name, Convert.ToString(it.Value), RegistryValueKind.String); break;
+                        default: throw new Exception("unknown type " + it.Kind);
+                    }
+                }
+            }
+        }
+
+        static string Run(string exe, string args)
+        {
+            var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            using (var p = Process.Start(psi))
+            {
+                string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                p.WaitForExit(30000);
+                if (p.ExitCode != 0) throw new Exception(o.Trim());
+                return o;
+            }
+        }
+
+        public static string ActivePlan()
+        {
+            try
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(Run("powercfg.exe", "/getactivescheme"), @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+                return m.Success ? m.Value.ToLowerInvariant() : null;
+            }
+            catch { return null; }
+        }
+
+        // the Memory Compression process only exists while compression is on; no admin needed to see it
+        public static bool MemoryCompressionOn() { return Process.GetProcessesByName("Memory Compression").Length > 0; }
+
+        // what would change; also used for the tick in the menu
+        public class Diff { public string Label, Now, Want; public bool Restart; }
+        public static List<Diff> Differences(TweakProfile p)
+        {
+            var list = new List<Diff>();
+            foreach (var it in p.Items)
+            {
+                var now = Current(it);
+                if (!Same(it, now)) list.Add(new Diff { Label = it.Label, Now = Show(now), Want = Show(it), Restart = it.IsService });
+            }
+            if (p.PowerPlan != null && !string.Equals(p.PowerPlan, ActivePlan(), StringComparison.OrdinalIgnoreCase))
+                list.Add(new Diff { Label = "Power plan", Now = "other", Want = p.PowerPlan });
+            if (p.MemoryCompression.HasValue && p.MemoryCompression.Value != MemoryCompressionOn())
+                list.Add(new Diff { Label = "Memory compression", Now = MemoryCompressionOn() ? "on" : "off", Want = p.MemoryCompression.Value ? "on" : "off", Restart = true });
+            return list;
+        }
+
+        // current values of everything the given profiles touch, as a new profile
+        public static TweakProfile Capture(string name, string description, IEnumerable<TweakProfile> from)
+        {
+            var cap = new TweakProfile { Name = name, Description = description };
+            var seen = new HashSet<string>();
+            bool plan = false, mc = false;
+            foreach (var p in from)
+            {
+                foreach (var it in p.Items) if (seen.Add(it.Id)) { var now = Current(it); if (now.Kind == "other" || now.Kind == "unreadable") continue; cap.Items.Add(now); }
+                plan |= p.PowerPlan != null; mc |= p.MemoryCompression.HasValue;
+            }
+            if (plan) cap.PowerPlan = ActivePlan();
+            if (mc) cap.MemoryCompression = MemoryCompressionOn();
+            return cap;
+        }
+
+        // ---- runs in the elevated copy (--apply-profile <file> <result file>)
+        public static int ApplyElevated(string file, string resultFile)
+        {
+            var log = new StringBuilder(); int fails = 0;
+            try
+            {
+                var p = Load(file);
+                // back up what's there now, so this switch can be undone
+                var backup = Capture("Before " + p.Name + " (" + DateTime.Now.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) + ")", "Saved automatically before switching to " + p.Name + ".", new[] { p });
+                string bfile = Path.Combine(Path.GetDirectoryName(file), "backups", DateTime.Now.ToString("yyyy-MM-dd HHmmss", CultureInfo.InvariantCulture) + " before " + Safe(p.Name) + ".json");
+                Save(backup, bfile);
+                int changed = 0; bool restart = false;
+                foreach (var it in p.Items)
+                {
+                    if (Same(it, Current(it))) continue;
+                    try { Write(it); changed++; restart |= it.IsService; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't set " + it.Label + ": " + ex.Message); }
+                }
+                if (p.PowerPlan != null && !string.Equals(p.PowerPlan, ActivePlan(), StringComparison.OrdinalIgnoreCase))
+                    try { Run("powercfg.exe", "/setactive " + p.PowerPlan); changed++; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't switch power plan (" + p.PowerPlan + "): " + ex.Message); }
+                if (p.MemoryCompression.HasValue && p.MemoryCompression.Value != MemoryCompressionOn())
+                    try { Run("powershell.exe", "-NoProfile -NonInteractive -Command \"" + (p.MemoryCompression.Value ? "Enable" : "Disable") + "-MMAgent -MemoryCompression\""); changed++; restart = true; }
+                    catch (Exception ex) { fails++; log.AppendLine("Couldn't change memory compression: " + ex.Message); }
+                log.Insert(0, "changed=" + changed + "\nrestart=" + (restart ? 1 : 0) + "\n");
+            }
+            catch (Exception ex) { fails++; log.AppendLine(ex.Message); }
+            try { File.WriteAllText(resultFile, log.ToString()); } catch { }
+            return fails;
+        }
+
+        public static string Safe(string s) { foreach (var c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '-'); return s; }
+
+        // starts the elevated copy and reports back on the UI thread
+        public static void Apply(Control ui, TweakProfile p, Action<string, bool> done)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg; bool ok = false;
+                string result = Path.GetTempFileName();
+                try
+                {
+                    var psi = new ProcessStartInfo(Application.ExecutablePath, "--apply-profile \"" + p.FilePath + "\" \"" + result + "\"") { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (!proc.WaitForExit(120000)) msg = "Windows is taking a long time; check again in a moment.";
+                        else
+                        {
+                            var lines = File.Exists(result) ? File.ReadAllLines(result) : new string[0];
+                            string changed = lines.Where(l => l.StartsWith("changed=")).Select(l => l.Substring(8)).FirstOrDefault() ?? "0";
+                            bool restart = lines.Contains("restart=1");
+                            var errors = lines.Where(l => !l.StartsWith("changed=") && !l.StartsWith("restart=") && l.Trim().Length > 0).ToList();
+                            ok = proc.ExitCode == 0;
+                            msg = (ok ? "Switched to " : "Partly switched to ") + p.Name + ": " + changed + (changed == "1" ? " setting" : " settings") + " changed.";
+                            if (restart) msg += " Restart for service and memory changes to take effect.";
+                            if (errors.Count > 0) msg += "\n" + string.Join("\n", errors.Take(3));
+                        }
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex) { msg = ex.NativeErrorCode == 1223 ? "Cancelled. Switching profiles needs your OK (admin)." : "Couldn't switch: " + ex.Message; }
+                catch (Exception ex) { msg = "Couldn't switch: " + ex.Message; }
+                try { File.Delete(result); } catch { }
+                try { ui.BeginInvoke((Action)(() => done(msg, ok))); } catch { }
+            });
+        }
+
+        // --check-profiles <out file>: plain-text report of every profile against this PC (no admin, changes nothing)
+        public static int Check(string outFile)
+        {
+            var b = new StringBuilder();
+            foreach (var p in LoadAll())
+            {
+                var d = Differences(p);
+                b.AppendLine(p.Name + ": " + (d.Count == 0 ? "matches this PC" : d.Count + " differences"));
+                foreach (var x in d) b.AppendLine("  " + x.Label + ": " + x.Now + " -> " + x.Want);
+            }
+            File.WriteAllText(outFile, b.ToString());
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU overclock profiles (AMD)
+    // JSON files in profiles\gpu, applied through AMD's ADLX library (amdadlx64.dll, installed with the
+    // Radeon driver) - the same settings Adrenalin's Performance > Tuning page changes.
+    class GpuProfile
+    {
+        public string Name = "", Description = "", FilePath;
+        public bool Factory;
+        public int? ClockOffset, VoltageOffset, VramMax, PowerLimit, MemTiming;   // MemTiming: 0 default, 1 fast
+        public List<int[]> Fan;   // [temperature C, speed %]
+    }
+
+    class GpuState
+    {
+        public bool AtFactory;
+        public int ClockOffset, VoltageOffset, VramMax, PowerLimit, MemTiming;
+        public List<int[]> Fan = new List<int[]>();
+        public string Gpu = "";
+        public override string ToString()
+        {
+            return Gpu + ": " + (AtFactory ? "factory settings" : "clock " + (ClockOffset >= 0 ? "+" : "") + ClockOffset + " MHz, " + VoltageOffset + " mV, VRAM " + VramMax + " MHz" + (MemTiming == 1 ? " fast timing" : "") + ", power " + (PowerLimit >= 0 ? "+" : "") + PowerLimit + "%")
+                + "; fan " + string.Join(" ", Fan.Select(f => f[0] + "C:" + f[1] + "%"));
+        }
+    }
+
+    sealed class Adlx : IDisposable
+    {
+        [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibrary(string n);
+        [DllImport("kernel32", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr h, string n);
+        [StructLayout(LayoutKind.Sequential)] struct Range { public int Min, Max, Step; }
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int QueryFullVersion(out ulong v);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int InitFn(ulong v, out IntPtr sys);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int TermFn();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int PtrOut(IntPtr s, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IntOut(IntPtr s, out int v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IntIn(IntPtr s, int v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ByteOut(IntPtr s, out byte v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QI(IntPtr s, [MarshalAs(UnmanagedType.LPWStr)] string iid, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuByteOut(IntPtr s, IntPtr gpu, out byte v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuPtrOut(IntPtr s, IntPtr gpu, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GpuIn(IntPtr s, IntPtr gpu);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int AtOut(IntPtr s, uint i, out IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint UintRet(IntPtr s);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int LongRet(IntPtr s);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ListErrOut(IntPtr s, IntPtr list, out int err);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ListIn(IntPtr s, IntPtr list);
+
+        static T V<T>(IntPtr obj, int i) where T : class
+        {
+            IntPtr vt = Marshal.ReadIntPtr(obj);
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, i * IntPtr.Size), typeof(T));
+        }
+        static void Rel(IntPtr o) { if (o != IntPtr.Zero) V<LongRet>(o, 1)(o); }
+        static IntPtr Q(IntPtr o, string iid) { IntPtr p; return o != IntPtr.Zero && V<QI>(o, 2)(o, iid, out p) == 0 ? p : IntPtr.Zero; }
+        static readonly string[] Results = { "OK", "already enabled", "already initialized", "failed", "invalid value", "bad version", "unknown interface", "terminated", "driver init error", "not found", "invalid object", "orphan objects", "not supported", "pending", "GPU inactive", "GPU in use", "timed out", "not active", "reset needed" };
+        static void Ok(int r, string what) { if (r != 0) throw new Exception(what + ": " + (r >= 0 && r < Results.Length ? Results[r] : "error " + r)); }
+
+        static readonly object gate = new object();
+        IntPtr dll, sys, gpus, gpu, tun, gfx, vram, power, fan;
+        TermFn term;
+        string name = "";
+
+        public Adlx()
+        {
+            Monitor.Enter(gate);
+            try
+            {
+                dll = LoadLibrary("amdadlx64.dll");
+                if (dll == IntPtr.Zero) throw new Exception("AMD's ADLX library isn't installed (it comes with the Radeon driver)");
+                var qv = (QueryFullVersion)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXQueryFullVersion"), typeof(QueryFullVersion));
+                var init = (InitFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXInitialize"), typeof(InitFn));
+                term = (TermFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(dll, "ADLXTerminate"), typeof(TermFn));
+                ulong ver; Ok(qv(out ver), "ADLX version");
+                Ok(init(ver, out sys), "ADLX start");
+                Ok(V<PtrOut>(sys, 1)(sys, out gpus), "GPU list");
+                if (V<UintRet>(gpus, 3)(gpus) == 0) throw new Exception("no AMD GPU found");
+                Ok(V<AtOut>(gpus, 11)(gpus, 0, out gpu), "GPU");
+                IntPtr np; if (V<PtrOut>(gpu, 7)(gpu, out np) == 0) name = Marshal.PtrToStringAnsi(np);
+                Ok(V<PtrOut>(sys, 8)(sys, out tun), "tuning services");
+                IntPtr i;
+                if (V<GpuPtrOut>(tun, 14)(tun, gpu, out i) == 0) { gfx = Q(i, "IADLXManualGraphicsTuning2"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 15)(tun, gpu, out i) == 0) { vram = Q(i, "IADLXManualVRAMTuning2"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 17)(tun, gpu, out i) == 0) { power = Q(i, "IADLXManualPowerTuning"); Rel(i); }
+                if (V<GpuPtrOut>(tun, 16)(tun, gpu, out i) == 0) { fan = Q(i, "IADLXManualFanTuning"); Rel(i); }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        public void Dispose()
+        {
+            foreach (var p in new[] { fan, power, vram, gfx, tun, gpu, gpus }) try { Rel(p); } catch { }
+            fan = power = vram = gfx = tun = gpu = gpus = IntPtr.Zero;
+            try { if (sys != IntPtr.Zero && term != null) term(); } catch { }
+            sys = IntPtr.Zero;
+            if (Monitor.IsEntered(gate)) Monitor.Exit(gate);
+        }
+
+        public GpuState Read()
+        {
+            var s = new GpuState { Gpu = name };
+            byte b; if (V<GpuByteOut>(tun, 4)(tun, gpu, out b) == 0) s.AtFactory = b != 0;
+            int v;
+            if (gfx != IntPtr.Zero) { if (V<IntOut>(gfx, 7)(gfx, out v) == 0) s.ClockOffset = v; if (V<IntOut>(gfx, 10)(gfx, out v) == 0) s.VoltageOffset = v; }
+            if (vram != IntPtr.Zero && V<IntOut>(vram, 8)(vram, out v) == 0) s.VramMax = v;
+            if (vram != IntPtr.Zero && V<IntOut>(vram, 5)(vram, out v) == 0) s.MemTiming = v;
+            if (power != IntPtr.Zero && V<IntOut>(power, 4)(power, out v) == 0) s.PowerLimit = v;
+            if (fan != IntPtr.Zero)
+            {
+                IntPtr list;
+                if (V<PtrOut>(fan, 4)(fan, out list) == 0)
+                {
+                    uint n = V<UintRet>(list, 3)(list);
+                    for (uint k = 0; k < n; k++)
+                    {
+                        IntPtr st; if (V<AtOut>(list, 11)(list, k, out st) != 0) continue;
+                        int sp, te; V<IntOut>(st, 3)(st, out sp); V<IntOut>(st, 5)(st, out te);
+                        s.Fan.Add(new[] { te, sp }); Rel(st);
+                    }
+                    Rel(list);
+                }
+            }
+            return s;
+        }
+
+        public void Apply(GpuProfile p)
+        {
+            if (p.Factory) { Ok(V<GpuIn>(tun, 5)(tun, gpu), "reset to factory"); return; }
+            if (p.ClockOffset.HasValue) { if (gfx == IntPtr.Zero) throw new Exception("clock tuning isn't available"); Ok(V<IntIn>(gfx, 8)(gfx, p.ClockOffset.Value), "clock offset " + p.ClockOffset.Value); }
+            if (p.VoltageOffset.HasValue) { if (gfx == IntPtr.Zero) throw new Exception("voltage tuning isn't available"); Ok(V<IntIn>(gfx, 11)(gfx, p.VoltageOffset.Value), "voltage offset " + p.VoltageOffset.Value); }
+            if (p.MemTiming.HasValue) { if (vram == IntPtr.Zero) throw new Exception("VRAM tuning isn't available"); Ok(V<IntIn>(vram, 6)(vram, p.MemTiming.Value), "memory timing"); }
+            if (p.VramMax.HasValue) { if (vram == IntPtr.Zero) throw new Exception("VRAM tuning isn't available"); Ok(V<IntIn>(vram, 9)(vram, p.VramMax.Value), "VRAM " + p.VramMax.Value); }
+            if (p.PowerLimit.HasValue) { if (power == IntPtr.Zero) throw new Exception("power tuning isn't available"); Ok(V<IntIn>(power, 5)(power, p.PowerLimit.Value), "power limit " + p.PowerLimit.Value); }
+            if (p.Fan != null && p.Fan.Count > 0)
+            {
+                if (fan == IntPtr.Zero) throw new Exception("fan tuning isn't available");
+                IntPtr list; Ok(V<PtrOut>(fan, 5)(fan, out list), "fan curve");
+                try
+                {
+                    uint n = V<UintRet>(list, 3)(list);
+                    if (n != p.Fan.Count) throw new Exception("fan curve needs " + n + " points, the profile has " + p.Fan.Count);
+                    for (uint k = 0; k < n; k++)
+                    {
+                        IntPtr st; Ok(V<AtOut>(list, 11)(list, k, out st), "fan point");
+                        try { Ok(V<IntIn>(st, 6)(st, p.Fan[(int)k][0]), "fan temperature"); Ok(V<IntIn>(st, 4)(st, p.Fan[(int)k][1]), "fan speed"); }
+                        finally { Rel(st); }
+                    }
+                    int bad; int r = V<ListErrOut>(fan, 6)(fan, list, out bad);
+                    if (r != 0) throw new Exception("fan curve point " + (bad + 1) + " isn't allowed");
+                    Ok(V<ListIn>(fan, 7)(fan, list), "fan curve");
+                }
+                finally { Rel(list); }
+            }
+        }
+    }
+
+    static class GpuProfiles
+    {
+        public static string Dir { get { return Path.Combine(Profiles.Dir, "gpu"); } }
+
+        public static List<GpuProfile> LoadAll()
+        {
+            var list = new List<GpuProfile>();
+            try
+            {
+                if (Directory.Exists(Dir))
+                    foreach (var f in Directory.GetFiles(Dir, "*.json"))
+                        try { list.Add(Load(f)); } catch (Exception ex) { Sampler.Log("gpu profile " + f + ": " + ex.Message); }
+            }
+            catch { }
+            list.Sort((a, b) => a.Factory != b.Factory ? (a.Factory ? -1 : 1) : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return list;
+        }
+
+        static int? Int(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null ? (int?)Convert.ToInt32(v, CultureInfo.InvariantCulture) : null; }
+
+        public static GpuProfile Load(string file)
+        {
+            var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+            object o;
+            var p = new GpuProfile { FilePath = file, Name = d.TryGetValue("name", out o) ? Convert.ToString(o) : Path.GetFileNameWithoutExtension(file), Description = d.TryGetValue("description", out o) ? Convert.ToString(o) : "" };
+            p.Factory = d.TryGetValue("factory", out o) && o is bool && (bool)o;
+            p.ClockOffset = Int(d, "clockOffset"); p.VoltageOffset = Int(d, "voltageOffset"); p.VramMax = Int(d, "vramMaxMHz"); p.PowerLimit = Int(d, "powerLimit");
+            if (d.TryGetValue("memoryTiming", out o) && o != null) { var t = Convert.ToString(o).ToLowerInvariant(); p.MemTiming = t.StartsWith("fast") ? 1 : t == "default" ? 0 : (int?)null; }
+            if (d.TryGetValue("fanCurve", out o) && o is object[])
+                p.Fan = ((object[])o).Select(pt => ((object[])pt).Select(x => Convert.ToInt32(x, CultureInfo.InvariantCulture)).ToArray()).ToList();
+            return p;
+        }
+
+        public static bool Matches(GpuProfile p, GpuState s)
+        {
+            if (p.Factory) return s.AtFactory;
+            if (s.AtFactory) return false;
+            if (p.ClockOffset.HasValue && p.ClockOffset.Value != s.ClockOffset) return false;
+            if (p.VoltageOffset.HasValue && p.VoltageOffset.Value != s.VoltageOffset) return false;
+            if (p.VramMax.HasValue && p.VramMax.Value != s.VramMax) return false;
+            if (p.PowerLimit.HasValue && p.PowerLimit.Value != s.PowerLimit) return false;
+            if (p.MemTiming.HasValue && p.MemTiming.Value != s.MemTiming) return false;
+            if (p.Fan != null && p.Fan.Count == s.Fan.Count)
+                for (int i = 0; i < p.Fan.Count; i++) if (p.Fan[i][0] != s.Fan[i][0] || p.Fan[i][1] != s.Fan[i][1]) return false;
+            return true;
+        }
+
+        public static string Describe(GpuProfile p)
+        {
+            if (p.Factory) return "AMD factory settings";
+            var parts = new List<string>();
+            if (p.ClockOffset.HasValue) parts.Add("clock " + (p.ClockOffset.Value >= 0 ? "+" : "") + p.ClockOffset.Value + " MHz");
+            if (p.VoltageOffset.HasValue) parts.Add(p.VoltageOffset.Value + " mV");
+            if (p.VramMax.HasValue) parts.Add("VRAM " + p.VramMax.Value + " MHz");
+            if (p.MemTiming.HasValue) parts.Add(p.MemTiming.Value == 1 ? "fast VRAM timing" : "default VRAM timing");
+            if (p.PowerLimit.HasValue) parts.Add("power " + (p.PowerLimit.Value >= 0 ? "+" : "") + p.PowerLimit.Value + "%");
+            if (p.Fan != null) parts.Add("fan curve up to " + p.Fan.Last()[1] + "% at " + p.Fan.Last()[0] + "°C");
+            return string.Join(", ", parts);
+        }
+
+        // AMD's library crashes if it is started a second time in one process, and a crash in it
+        // must never take the strip down, so every GPU action runs in a short-lived child process.
+        static string RunChild(string args, int timeoutMs)
+        {
+            string outFile = Path.Combine(Path.GetTempPath(), "um-gpu-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath, args + " \"" + outFile + "\"") { UseShellExecute = false, CreateNoWindow = true };
+                using (var pr = Process.Start(psi))
+                {
+                    if (!pr.WaitForExit(timeoutMs)) { try { pr.Kill(); } catch { } throw new Exception("the AMD driver didn't answer in time"); }
+                    if (!File.Exists(outFile)) throw new Exception("AMD's driver library crashed (code 0x" + pr.ExitCode.ToString("X") + ")");
+                }
+                return File.ReadAllText(outFile);
+            }
+            finally { try { File.Delete(outFile); } catch { } }
+        }
+
+        static Dictionary<string, string> Lines(string text)
+        {
+            var d = new Dictionary<string, string>();
+            foreach (var l in text.Split('\n')) { int i = l.IndexOf('='); if (i > 0) d[l.Substring(0, i).Trim()] = l.Substring(i + 1).TrimEnd('\r'); }
+            return d;
+        }
+
+        static string StateText(GpuState s)
+        {
+            return "gpu=" + s.Gpu + "\nfactory=" + (s.AtFactory ? 1 : 0) + "\nclock=" + s.ClockOffset + "\nvolt=" + s.VoltageOffset + "\nvram=" + s.VramMax +
+                "\npower=" + s.PowerLimit + "\ntiming=" + s.MemTiming + "\nfan=" + string.Join(";", s.Fan.Select(f => f[0] + "," + f[1])) + "\n";
+        }
+
+        static GpuState ParseState(Dictionary<string, string> d)
+        {
+            Func<string, int> n = k => { string v; int x; return d.TryGetValue(k, out v) && int.TryParse(v, out x) ? x : 0; };
+            var s = new GpuState { Gpu = d.ContainsKey("gpu") ? d["gpu"] : "", AtFactory = n("factory") == 1, ClockOffset = n("clock"), VoltageOffset = n("volt"), VramMax = n("vram"), PowerLimit = n("power"), MemTiming = n("timing") };
+            string fan; if (d.TryGetValue("fan", out fan) && fan.Length > 0)
+                foreach (var pt in fan.Split(';')) { var a = pt.Split(','); int t, sp; if (a.Length == 2 && int.TryParse(a[0], out t) && int.TryParse(a[1], out sp)) s.Fan.Add(new[] { t, sp }); }
+            return s;
+        }
+
+        public static GpuState Read()
+        {
+            var d = Lines(RunChild("--gpu-read", 15000));
+            if (d.ContainsKey("error")) throw new Exception(d["error"]);
+            return ParseState(d);
+        }
+
+        public static string Apply(GpuProfile p, out bool ok)
+        {
+            ok = false;
+            var d = Lines(RunChild("--gpu-apply \"" + p.FilePath + "\"", 30000));
+            if (d.ContainsKey("error")) return "GPU: couldn't apply " + p.Name + ": " + d["error"];
+            var s = ParseState(d);
+            ok = Matches(p, s);
+            return ok ? "GPU: " + p.Name + " applied (" + Describe(p) + ")." : "GPU: " + p.Name + " sent, but the driver now reports " + s + ".";
+        }
+
+        // child side: --gpu-read <out>
+        public static int ChildRead(string outFile)
+        {
+            string text;
+            try { using (var a = new Adlx()) text = StateText(a.Read()); }
+            catch (Exception ex) { text = "error=" + ex.Message.Replace('\n', ' ') + "\n"; }
+            File.WriteAllText(outFile, text);
+            return 0;
+        }
+
+        // child side: --gpu-apply <profile file> <out>
+        public static int ChildApply(string file, string outFile)
+        {
+            string text;
+            try
+            {
+                var p = Load(file);
+                using (var a = new Adlx()) { a.Apply(p); Thread.Sleep(300); text = StateText(a.Read()); }
+                Sampler.Log("gpu profile applied: " + p.Name);
+            }
+            catch (Exception ex) { text = "error=" + ex.Message.Replace('\n', ' ') + "\n"; }
+            File.WriteAllText(outFile, text);
+            return 0;
+        }
+
+        // --gpu-status <out file>: read-only human report (for testing)
+        public static int Status(string outFile)
+        {
+            var b = new StringBuilder();
+            try
+            {
+                GpuState s; using (var a = new Adlx()) s = a.Read();
+                b.AppendLine(s.ToString());
+                foreach (var p in LoadAll()) b.AppendLine((Matches(p, s) ? "[x] " : "[ ] ") + p.Name + ": " + Describe(p));
+            }
+            catch (Exception ex) { b.AppendLine("Error: " + ex.Message); }
+            File.WriteAllText(outFile, b.ToString());
+            return 0;
+        }
+    }
+
+    // tiny "type a name" dialog
+    static class Ask
+    {
+        public static string Text(IWin32Window owner, string title, string prompt, string value)
+        {
+            using (var f = new Form { Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(Program.S(360), Program.S(120)), TopMost = true })
+            {
+                var l = new Label { Text = prompt, Left = Program.S(12), Top = Program.S(12), Width = Program.S(336) };
+                var t = new TextBox { Text = value, Left = Program.S(12), Top = Program.S(36), Width = Program.S(336) };
+                var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Left = Program.S(192), Top = Program.S(76), Width = Program.S(75) };
+                var no = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Left = Program.S(273), Top = Program.S(76), Width = Program.S(75) };
+                f.Controls.AddRange(new Control[] { l, t, ok, no }); f.AcceptButton = ok; f.CancelButton = no;
+                return f.ShowDialog(owner) == DialogResult.OK && t.Text.Trim().Length > 0 ? t.Text.Trim() : null;
+            }
         }
     }
 
