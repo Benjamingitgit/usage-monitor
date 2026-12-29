@@ -19,6 +19,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Usage Monitor")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
@@ -31,6 +32,7 @@ namespace UsageMonitor
         public static Settings Cfg;
         public static Sampler Sys;
         public static ClaudeMon Claude;
+        public static Peripherals Devices;
         public static float Scale = 1f;
         public static string SnapshotDir;
         public const string AppName = "Usage Monitor";
@@ -65,8 +67,9 @@ namespace UsageMonitor
             Cfg = Settings.Load();
             Sys = new Sampler(); Sys.Start();
             Claude = new ClaudeMon(); Claude.Start();
+            Devices = new Peripherals(); Devices.Start();
             Application.Run(new BarForm());
-            Sys.Stop(); Claude.Stop();
+            Sys.Stop(); Claude.Stop(); Devices.Stop();
             GC.KeepAlive(mtx);
         }
         public static int S(float v) { return (int)Math.Round(v * Scale); }
@@ -81,6 +84,7 @@ namespace UsageMonitor
             new[]{"cputemp","CPU temperature"}, new[]{"gputemp","GPU temperature"}, new[]{"gpufan","GPU fan (%)"}, new[]{"boardfan","CPU / case fans (%)"},
             new[]{"net","Network  ↓ / ↑"},
             new[]{"power","Power now (W)"}, new[]{"pavg","Session average (W)"}, new[]{"pmin","Session minimum (W)"}, new[]{"pmax","Session maximum (W)"}, new[]{"pall","Average since app opened (W)"},
+            new[]{"mouse","Mouse battery"}, new[]{"kbd","Keyboard battery"},
             new[]{"session","Session stopwatch"}, new[]{"battery","Battery life left (at session average)"},
             new[]{"claude","Claude"}, new[]{"codex","ChatGPT / Codex"}, new[]{"gemini","Gemini (Antigravity)"} };
 
@@ -103,7 +107,7 @@ namespace UsageMonitor
             new[]{"lcd","LCD","Amber calculator screen with ghost digits"},
             new[]{"underline","Underline","Big numbers, live graphs, level lines"} };
 
-        public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
+        public List<string> Bar = new List<string> { "cpu", "cputemp", "gputemp", "gpufan", "boardfan", "ram", "mouse", "kbd", "net", "power", "pavg", "session", "battery", "claude", "codex", "gemini" };   // shown
         public List<string> Order = new List<string>();                                                                      // all, in display order
         public int Interval = 1000;
         public int OffsetX = -1;
@@ -153,7 +157,7 @@ namespace UsageMonitor
                 "usagedir=" + UsageDir, "resetfmt=" + ResetFmt, "windows=" + Windows, "segs=" + Segs,
                 "gaugepct=" + GaugePct, "gappct=" + GapPct, "linepct=" + LinePct,
                 "cardh=" + CardH, "cardpad=" + CardPad, "cardradius=" + CardRadius, "cardalpha=" + CardAlpha, "cardborder=" + B(CardBorder),
-                "ver=3" };
+                "ver=4" };
         }
         static string B(bool b) { return b ? "1" : "0"; }
 
@@ -218,6 +222,16 @@ namespace UsageMonitor
                     // a hidden GPU item may sit at the far end, where the strip drops items first
                     int i = lst.IndexOf(s.Bar.Contains("gpu") ? "gpu" : "cpu");
                     lst.InsertRange(i + 1, new[] { "cputemp", "gputemp", "gpufan", "boardfan" });
+                }
+            }
+            if (ver < 4)
+            {
+                // version 4 added mouse and keyboard batteries; switch them on, after memory
+                foreach (var lst in new[] { s.Bar, s.Order })
+                {
+                    if (lst.Count == 0 || lst.Contains("mouse")) continue;
+                    int i = lst.IndexOf("ram");
+                    lst.InsertRange(i < 0 ? lst.Count : i + 1, new[] { "mouse", "kbd" });
                 }
             }
             s.GaugePct = Math.Max(40, Math.Min(250, s.GaugePct)); s.GapPct = Math.Max(30, Math.Min(250, s.GapPct)); s.LinePct = Math.Max(80, Math.Min(140, s.LinePct));
@@ -646,6 +660,7 @@ namespace UsageMonitor
 
         void BatteryStatic()
         {
+            if ((SystemInformation.PowerStatus.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0) return;
             double full = 0, design = 0;
             using (var s = new ManagementObjectSearcher(@"root\wmi", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity"))
                 foreach (ManagementObject o in s.Get()) using (o) full += U(o["FullChargedCapacity"]);
@@ -834,6 +849,228 @@ namespace UsageMonitor
         }
     }
 
+    // ------------------------------------------------------------------ mouse and keyboard batteries
+    // Both are asked directly over their USB receivers (read-only HID requests, no vendor app needed):
+    // Logitech devices with HID++ 2.0 "unified battery", and mice on Compx receivers (vendor 3554,
+    // e.g. QPAD Mark Model 5) with that chip's battery command.
+    class Peripheral
+    {
+        public string Id, Name, Short;
+        public double RatedHours;              // maker's "up to" figure, used until the drain has been measured
+        public int Level = -1;                 // percent, -1 = never read
+        public bool Charging;
+        public double Volts = double.NaN;
+        public DateTime Seen = DateTime.MinValue;
+        public double Hours, Drop;             // measured use: hours awake and percent spent in them
+        double pending; int anchor = -1; bool stepSeen; DateTime last = DateTime.MinValue;
+
+        public bool Fresh { get { return Level >= 0 && (DateTime.Now - Seen).TotalMinutes < 10; } }
+        public bool Measured { get { return Drop >= 3 && Hours > 0; } }
+        public double HoursLeft { get { return Level < 0 ? double.NaN : Measured ? Level * Hours / Drop : Level * RatedHours / 100; } }
+        public string Left
+        {
+            get
+            {
+                double h = HoursLeft;
+                if (double.IsNaN(h)) return "—";
+                string t = h >= 72 ? (int)Math.Round(h / 24) + "d" : (int)Math.Round(h) + "h";
+                return Measured ? t : "~" + t;
+            }
+        }
+
+        // Counts only time the device answered without a long break, from one percent step to the next.
+        public void Add(int level, bool charging, DateTime now)
+        {
+            double gap = (now - last).TotalHours;
+            last = now; Level = level; Charging = charging; Seen = now;
+            if (charging || anchor < 0 || gap > 0.1 || level > anchor + 2) { anchor = charging ? -1 : level; pending = 0; stepSeen = false; return; }
+            pending += gap;
+            if (level >= anchor) return;
+            // the first step after a break started somewhere inside a percent, so it isn't counted
+            if (stepSeen) { Hours += pending; Drop += anchor - level; }
+            stepSeen = true; anchor = level; pending = 0;
+            if (Drop > 60) { Drop /= 2; Hours /= 2; }   // lean towards recent habits
+        }
+    }
+
+    class Peripherals
+    {
+        public readonly object Lock = new object();
+        public readonly Peripheral Mouse = new Peripheral { Id = "mouse", Name = "Mouse", Short = "MSE", RatedHours = 88 };
+        public readonly Peripheral Keyboard = new Peripheral { Id = "kbd", Name = "Keyboard", Short = "KBD", RatedHours = 42 };
+        Thread th; volatile bool stop; readonly AutoResetEvent wake = new AutoResetEvent(false);
+        static string FilePath { get { return Path.Combine(Settings.Dir, "peripherals.ini"); } }
+
+        public void Start() { Load(); th = new Thread(Run) { IsBackground = true, Name = "peripherals" }; th.Start(); }
+        public void Stop() { stop = true; wake.Set(); }
+
+        void Run()
+        {
+            while (!stop)
+            {
+                bool mouse = false, kbd = false;
+                try { mouse = ReadMouse(); } catch (Exception ex) { Sampler.Log("mouse battery: " + ex.Message); }
+                try { kbd = ReadKeyboard(); } catch (Exception ex) { Sampler.Log("keyboard battery: " + ex.Message); }
+                if (mouse || kbd) Save();
+                wake.WaitOne(mouse && kbd ? 60000 : 20000);
+            }
+        }
+
+        void Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                foreach (var line in File.ReadAllLines(FilePath))
+                {
+                    var a = line.Split(new[] { '=', ',' });
+                    var p = a[0] == "mouse" ? Mouse : a[0] == "kbd" ? Keyboard : null;
+                    if (p == null || a.Length < 5) continue;
+                    var c = CultureInfo.InvariantCulture;
+                    p.Level = int.Parse(a[1], c); p.Hours = double.Parse(a[2], c); p.Drop = double.Parse(a[3], c);
+                    p.Seen = new DateTime(long.Parse(a[4], c));
+                }
+            }
+            catch (Exception ex) { Sampler.Log("peripherals load: " + ex.Message); }
+        }
+
+        void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                lock (Lock) File.WriteAllLines(FilePath, new[] { Mouse, Keyboard }.Select(p => string.Format(CultureInfo.InvariantCulture, "{0}={1},{2},{3},{4}", p.Id, p.Level, p.Hours, p.Drop, p.Seen.Ticks)));
+            }
+            catch { }
+        }
+
+        bool ReadMouse()
+        {
+            foreach (var path in Hid.Find("vid_3554", 0xFF02, 2, 17))
+                using (var d = new Hid(path, 17))
+                {
+                    var r = d.Ask(Compx(4), x => x[0] == 8 && x[1] == 4, 700);
+                    // r[5] = 2 data bytes, r[6] = percent, r[7] = charging, r[8..9] = millivolts
+                    if (r == null || r[2] != 0 || r[6] > 100 || r[6] == 0) continue;
+                    lock (Lock) { Mouse.Add(r[6], r[7] != 0, DateTime.Now); Mouse.Volts = (r[8] << 8 | r[9]) / 1000.0; }
+                    return true;
+                }
+            return false;
+        }
+
+        static byte[] Compx(byte command)
+        {
+            var m = new byte[17]; m[0] = 8; m[1] = command;
+            m[16] = (byte)(0x55 - m.Take(16).Sum(b => b));
+            return m;
+        }
+
+        const byte Swid = 0x07;   // tags our HID++ replies, so G HUB's traffic isn't mistaken for them
+
+        bool ReadKeyboard()
+        {
+            foreach (var path in Hid.Find("vid_046d", 0xFF00, 2, 20))
+                using (var d = new Hid(path, 20))
+                    for (byte dev = 1; dev <= 2; dev++)   // slot on the receiver
+                    {
+                        // ask where the unified battery feature (0x1004) sits, then read its status
+                        var f = HidPP(d, dev, 0x00, 0x00, 0x10, 0x04);
+                        if (f == null || f[4] == 0) continue;
+                        var s = HidPP(d, dev, f[4], 0x10);
+                        if (s == null || s[4] == 0 || s[4] > 100) continue;
+                        lock (Lock) Keyboard.Add(s[4], s[6] == 1 || s[6] == 2, DateTime.Now);
+                        return true;
+                    }
+            return false;
+        }
+
+        static byte[] HidPP(Hid d, byte dev, byte feature, byte function, params byte[] args)
+        {
+            var m = new byte[20]; m[0] = 0x11; m[1] = dev; m[2] = feature; m[3] = (byte)(function | Swid);
+            Array.Copy(args, 0, m, 4, args.Length);
+            return d.Ask(m, x => x[0] == 0x11 && x[1] == dev && x[2] == feature && x[3] == m[3], 700);
+        }
+    }
+
+    // one HID collection, opened shared so the vendor's own app keeps working
+    sealed class Hid : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)] struct IfData { public int Size; public Guid Class; public int Flags; public IntPtr Reserved; }
+        [StructLayout(LayoutKind.Sequential)] struct Caps { public ushort Usage, UsagePage, InLen, OutLen, FeatLen; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 27)] public ushort[] Rest; }
+        [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid g);
+        [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr p);
+        [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr p);
+        [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr p, out Caps c);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int flags);
+        [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr dev, ref Guid g, int i, ref IfData d);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref IfData d, IntPtr detail, int size, out int need, IntPtr info);
+        [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle CreateFile(string n, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr t);
+
+        static SafeFileHandle Open(string path, uint access) { return CreateFile(path, access, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero); }
+
+        public static List<string> Find(string vendor, int usagePage, int usage, int outLen)
+        {
+            var res = new List<string>();
+            Guid g; HidD_GetHidGuid(out g);
+            var set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);   // present, device interfaces
+            if (set == new IntPtr(-1)) return res;
+            try
+            {
+                var d = new IfData(); d.Size = Marshal.SizeOf(typeof(IfData));
+                for (int i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref d); i++)
+                {
+                    int need; SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out need, IntPtr.Zero);
+                    var buf = Marshal.AllocHGlobal(need);
+                    try
+                    {
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        if (!SetupDiGetDeviceInterfaceDetail(set, ref d, buf, need, out need, IntPtr.Zero)) continue;
+                        string path = Marshal.PtrToStringUni(IntPtr.Add(buf, 4));
+                        if (path.IndexOf(vendor, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        using (var h = Open(path, 0))
+                        {
+                            IntPtr pp; if (h.IsInvalid || !HidD_GetPreparsedData(h, out pp)) continue;
+                            Caps c; HidP_GetCaps(pp, out c); HidD_FreePreparsedData(pp);
+                            if (c.UsagePage == usagePage && c.Usage == usage && c.OutLen == outLen) res.Add(path);
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            return res;
+        }
+
+        readonly FileStream fs; readonly int len; byte[] buffer; IAsyncResult reading;
+
+        public Hid(string path, int reportLength)
+        {
+            len = reportLength;
+            var h = Open(path, 0xC0000000);
+            if (h.IsInvalid) throw new IOException("can't open the device");
+            fs = new FileStream(h, FileAccess.ReadWrite, len, true);
+        }
+
+        // sends one report and waits for the reply that matches; null if the device stays quiet
+        public byte[] Ask(byte[] message, Func<byte[], bool> isReply, int ms)
+        {
+            if (reading == null) { buffer = new byte[len]; reading = fs.BeginRead(buffer, 0, len, null, null); }
+            fs.Write(message, 0, message.Length); fs.Flush();
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (!reading.AsyncWaitHandle.WaitOne(Math.Max(1, ms - (int)sw.ElapsedMilliseconds))) break;
+                int n = fs.EndRead(reading); var got = buffer;
+                buffer = new byte[len]; reading = fs.BeginRead(buffer, 0, len, null, null);
+                if (n > 0 && isReply(got)) return got;
+            }
+            return null;
+        }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
     // ------------------------------------------------------------------ Claude usage
     class Limit { public string Key, Name; public double Pct; public DateTime? Resets; }
 
@@ -873,6 +1110,9 @@ namespace UsageMonitor
             while (!stop)
             {
                 var now = DateTime.Now;
+                // a new login (Claude Code ran, or you signed in again): read the limits right away
+                var cw = File.GetLastWriteTimeUtc(Path.Combine(Home, ".claude", ".credentials.json"));
+                if (cw != credSeen) { credSeen = cw; lastPlanTry = DateTime.MinValue; }
                 if (Program.Cfg.ClaudePlan && (forcePlan || (now - lastPlanTry).TotalSeconds > 180) && now > planBackoffUntil)
                 {
                     forcePlan = false; lastPlanTry = now;
@@ -899,7 +1139,47 @@ namespace UsageMonitor
 
         static string Home { get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } }
 
-        void FetchPlan()
+        // Claude Code's login token lasts a few hours, so after a night off it has expired until Claude Code
+        // next runs. Its own "/usage" command renews it without sending anything to a model.
+        DateTime lastRenew = DateTime.MinValue, credSeen = DateTime.MinValue;
+
+        bool RenewClaudeLogin()
+        {
+            if ((DateTime.Now - lastRenew).TotalMinutes < 10) return false;
+            string exe = Path.Combine(Home, ".local", "bin", "claude.exe");
+            string npm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm", "claude.cmd");
+            const string args = "-p \"/usage\" --output-format json --no-session-persistence";
+            ProcessStartInfo psi;
+            if (File.Exists(exe)) psi = new ProcessStartInfo(exe, args);
+            else if (File.Exists(npm)) psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"\"" + npm + "\" " + args + "\"");
+            else return false;
+            lastRenew = DateTime.Now;
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = psi.RedirectStandardOutput = psi.RedirectStandardError = true;
+            Directory.CreateDirectory(Settings.Dir); psi.WorkingDirectory = Settings.Dir;
+            // don't inherit another session's login or endpoint
+            foreach (var k in psi.EnvironmentVariables.Keys.Cast<string>().ToList())
+                if (k.StartsWith("claude", StringComparison.OrdinalIgnoreCase) || k.StartsWith("anthropic", StringComparison.OrdinalIgnoreCase)) psi.EnvironmentVariables.Remove(k);
+            try
+            {
+                using (var p = Process.Start(psi))
+                {
+                    p.StandardInput.Close();
+                    p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } Sampler.Log("claude login renewal timed out"); return false; }
+                    Sampler.Log("claude login renewal: exit " + p.ExitCode);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex) { Sampler.Log("claude login renewal: " + ex.Message); return false; }
+        }
+
+        // no network yet (just after sign-in): try again in 20 s instead of 3 minutes
+        static DateTime SoonAgain { get { return DateTime.Now.AddSeconds(-160); } }
+
+        void FetchPlan() { FetchPlan(true); }
+
+        void FetchPlan(bool mayRenew)
         {
             string cred = Path.Combine(Home, ".claude", ".credentials.json");
             if (!File.Exists(cred)) { lock (Lock) PlanStatus = "No Claude Code login found on this PC."; return; }
@@ -912,7 +1192,10 @@ namespace UsageMonitor
             {
                 long exp = Convert.ToInt64(o["expiresAt"]);
                 if (DateTimeOffset.FromUnixTimeMilliseconds(exp) < DateTimeOffset.UtcNow)
-                { lock (Lock) PlanStatus = "Login expired — open Claude Code once to refresh it."; return; }
+                {
+                    if (mayRenew && RenewClaudeLogin()) { FetchPlan(false); return; }
+                    lock (Lock) PlanStatus = "Login expired — open Claude Code once to refresh it."; return;
+                }
             }
             var req = (HttpWebRequest)WebRequest.Create("https://api.anthropic.com/api/oauth/usage");
             req.Headers["Authorization"] = "Bearer " + tok;
@@ -928,6 +1211,8 @@ namespace UsageMonitor
             {
                 var r = ex.Response as HttpWebResponse;
                 int code = r == null ? 0 : (int)r.StatusCode;
+                if (code == 401 && mayRenew && RenewClaudeLogin()) { FetchPlan(false); return; }
+                if (r == null) lastPlanTry = SoonAgain;
                 string msg = code == 401 ? "Login rejected — open Claude Code to refresh it."
                            : code == 429 ? "Rate limited — will retry in a few minutes."
                            : "Couldn't reach Anthropic: " + ex.Message;
@@ -980,6 +1265,7 @@ namespace UsageMonitor
             catch (WebException ex)
             {
                 var r = ex.Response as HttpWebResponse; int code = r == null ? 0 : (int)r.StatusCode;
+                if (r == null) lastCodexTry = SoonAgain;
                 string msg = code == 401 || code == 403 ? "Codex login expired — open Codex once to refresh it."
                            : code == 429 ? "Rate limited — will retry in a few minutes." : "Couldn't reach ChatGPT: " + ex.Message;
                 if (code == 429) codexBackoffUntil = DateTime.Now.AddMinutes(5);
@@ -2505,6 +2791,27 @@ namespace UsageMonitor
                             single(new Row { Label = lab, Value = val, Tmpl = "88.8 W", ValColor = vc });
                             break;
                         }
+                    case "mouse": case "kbd":
+                        {
+                            var dv = Program.Devices;
+                            var row = new Row { Label = id == "mouse" ? "MSE" : "KBD", Value = "—", Tmpl = "100% · ~88h", Gauge = C.SysGauges };
+                            int level = demo ? (id == "mouse" ? 84 : 62) : -1;
+                            string left = demo ? (id == "mouse" ? "~74h" : "26h") : "";
+                            bool charging = false;
+                            if (!demo) lock (dv.Lock)
+                            {
+                                var p = id == "mouse" ? dv.Mouse : dv.Keyboard;
+                                if (p.Level >= 0) { level = p.Level; charging = p.Charging; left = p.Left; }
+                            }
+                            if (level >= 0)
+                            {
+                                row.Value = F.Pct(level) + " · " + (charging ? "chg" : left);
+                                row.Frac = level / 100.0; row.Used = 1 - level / 100.0;
+                                row.ValColor = charging ? T.Green : level <= 15 ? T.Red : level <= 30 ? T.Amber : Color.Empty;
+                            }
+                            single(row);
+                            break;
+                        }
                     case "session":
                         {
                             var el = DateTime.Now - s.ResetAt;
@@ -3132,6 +3439,27 @@ namespace UsageMonitor
                     y += r.Height;
                 }
                 else { Draw.Text(g, "No battery detected.", fLbl, T.Dim, p, y); y += S(20); }
+            }
+
+            // ---- mouse and keyboard
+            var dev = Program.Devices;
+            lock (dev.Lock)
+            {
+                Sec("Mouse & keyboard", "");
+                foreach (var d in new[] { dev.Mouse, dev.Keyboard })
+                {
+                    Draw.Text(g, d.Name, fLbl, T.Text, p, y);
+                    if (d.Level < 0) { Draw.TextR(g, "Not found", fLbl, T.Dim, W - p, y); y += S(22); continue; }
+                    Draw.TextR(g, d.Level + "%" + (d.Charging ? " · charging" : " · " + d.Left + " of use left"), fVal, T.Text, W - p, y);
+                    y += S(20);
+                    var meter = new RectangleF(p, y, W - 2 * p, S(6));
+                    Draw.FillRound(g, meter, S(3), T.Card);
+                    Draw.FillRound(g, new RectangleF(meter.X, meter.Y, Math.Max(S(6), meter.Width * d.Level / 100f), meter.Height), S(3), d.Level <= 15 ? T.Red : d.Level <= 30 ? T.Amber : T.Green);
+                    y += S(9);
+                    string note = d.Measured ? "from your measured drain, " + F.Num(d.Drop / d.Hours, 1) + "% per hour" : "~ estimate from the rated " + d.RatedHours + " h until your drain is measured";
+                    if (!d.Fresh) note = "asleep or off · last read " + d.Seen.ToString("d MMM HH:mm", CultureInfo.InvariantCulture);
+                    Draw.Text(g, note, fSmall, T.Dim, p, y); y += S(22);
+                }
             }
 
             // ---- Claude
